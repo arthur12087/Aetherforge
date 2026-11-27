@@ -13,6 +13,7 @@ namespace Aetherforge.Domain.NavigationTrial
     {
         private const int FirstLeg = 3, LastLeg = 7;
         private readonly TrialBranch _preferred;
+        private long[] _requestKeys = Array.Empty<long>();
         private TrialSearch[] _probes = Array.Empty<TrialSearch>();
         private int _cursor;
         private long _pendingSince;
@@ -44,7 +45,35 @@ namespace Aetherforge.Domain.NavigationTrial
             Candidate = _preferred = northCost <= southCost ? TrialBranch.North : TrialBranch.South;
         }
 
-        internal void Begin(long now) => StartedUs = now;
+        internal void Begin(long now, TrialActor[] actors)
+        {
+            StartedUs = now;
+            _requestKeys = actors.Select(actor => actor.RequestKey).ToArray();
+        }
+
+        private bool RequestsMatch(TrialActor[] actors)
+        {
+            if (_requestKeys.Length != actors.Length) return false;
+            for (int i = 0; i < actors.Length; i++)
+                if (_requestKeys[i] != actors[i].RequestKey) return false;
+            return true;
+        }
+
+        internal void RestartIfRequestsChanged(TrialActor[] actors, long now)
+        {
+            if (RequestsMatch(actors)) return;
+            // All legs and both branch outcomes belong to the same set of requests.
+            _requestKeys = actors.Select(actor => actor.RequestKey).ToArray();
+            _probes = Array.Empty<TrialSearch>();
+            _cursor = 0;
+            _pendingSince = now;
+            Array.Clear(_costs, 0, _costs.Length);
+            Candidate = _preferred;
+            Leg = FirstLeg;
+            NorthFailure = "";
+            SouthFailure = "";
+            CancelledBatches++;
+        }
 
         internal void Commit(long now)
         {
@@ -56,19 +85,12 @@ namespace Aetherforge.Domain.NavigationTrial
 
         internal (int Expansions, string Hold) Advance(TrialGrid grid, TrialActor[] actors, long now, int budget)
         {
-            if (Enumerable.Range(0, _probes.Length).Any(i => _probes[i].RequestKey != actors[i].RequestKey))
-            {
-                // No partial result of the superseded batch may authorize the next leg.
-                _probes = Array.Empty<TrialSearch>();
-                _cursor = 0;
-                CancelledBatches++;
-            }
             if (_probes.Length == 0)
             {
                 var goals = actors.Select(actor => TrialSimulation.GoalAt(Candidate, Leg, actor.Id)).ToArray();
                 _probes = actors.Select(actor => new TrialSearch(grid,
                     Leg == FirstLeg ? actor.Anchor : TrialSimulation.GoalAt(Candidate, Leg - 1, actor.Id),
-                    goals[actor.Id], Candidate, actor.RequestKey, goals.Take(actor.Id).ToArray())).ToArray();
+                    goals[actor.Id], Candidate, _requestKeys[actor.Id], goals.Take(actor.Id).ToArray())).ToArray();
                 _pendingSince = now;
             }
 
@@ -117,6 +139,7 @@ namespace Aetherforge.Domain.NavigationTrial
         internal TrialMacroSearch Clone()
         {
             var copy = (TrialMacroSearch)MemberwiseClone();
+            copy._requestKeys = (long[])_requestKeys.Clone();
             copy._costs = (long[])_costs.Clone();
             copy._probes = _probes.Select(probe => probe.Clone()).ToArray();
             return copy;
@@ -132,6 +155,8 @@ namespace Aetherforge.Domain.NavigationTrial
             Require(Leg >= FirstLeg && Leg <= LastLeg + 1 && _costs.Length == actors.Length &&
                 _costs.All(cost => cost >= 0) && _cursor >= 0 && _cursor < actors.Length && CancelledBatches >= 0);
             Require((phase >= FirstLeg) == StartedUs.HasValue && (!StartedUs.HasValue || StartedUs <= now));
+            Require(_requestKeys.Length == (StartedUs.HasValue ? actors.Length : 0) &&
+                _requestKeys.All(key => key > 0 && key < long.MaxValue));
             Require(Choice.HasValue == CommittedUs.HasValue &&
                 (!Choice.HasValue || Ready && Choice == Candidate && branch == Choice && StartedUs <= CommittedUs && CommittedUs <= now));
             Require(phase <= FirstLeg || Choice.HasValue);
@@ -141,7 +166,7 @@ namespace Aetherforge.Domain.NavigationTrial
                 (!alternateFailed || preferredFailed && !Choice.HasValue && hold == "NavigationBlocked"));
             if (!StartedUs.HasValue || Choice.HasValue) Require(_probes.Length == 0);
             if (phase == FirstLeg && !Choice.HasValue)
-                Require(reservationCount == 0 && actors.All(actor => actor.Arrived && actor.Search == null &&
+                Require(RequestsMatch(actors) && reservationCount == 0 && actors.All(actor => actor.Arrived && actor.Search == null &&
                     actor.Anchor.Equals(TrialSimulation.GoalAt(TrialBranch.North, FirstLeg - 1, actor.Id))));
             if (hold == "NavigationBudgetExceeded" && phase == FirstLeg && !Choice.HasValue) Require(PendingCount > 0);
             if (_probes.Length == 0) return;
@@ -152,13 +177,13 @@ namespace Aetherforge.Domain.NavigationTrial
                 var from = Leg == FirstLeg ? actors[i].Anchor : TrialSimulation.GoalAt(Candidate, Leg - 1, i);
                 Require(probe.Start.Equals(from) && probe.Status != TrialSearchStatus.NoPath &&
                     probe.HasReservedGoals(Enumerable.Range(0, i).Select(id => TrialSimulation.GoalAt(Candidate, Leg, id))));
-                probe.Validate(grid, Candidate, actors[i].RequestKey, TrialSimulation.GoalAt(Candidate, Leg, i));
+                probe.Validate(grid, Candidate, _requestKeys[i], TrialSimulation.GoalAt(Candidate, Leg, i));
             }
         }
 
         internal string Fingerprint =>
             $"{NorthCost}:{SouthCost}:{Candidate}:{Choice}:{Leg}:{StartedUs}:{CommittedUs}:{NorthFailure}:{SouthFailure}:" +
-            $"{CancelledBatches}:{_cursor}:{_pendingSince}:{string.Join(",", _costs)}:" +
+            $"{CancelledBatches}:{_cursor}:{_pendingSince}:{string.Join(",", _requestKeys)}:{string.Join(",", _costs)}:" +
             string.Join("|", _probes.Select(probe => probe.Fingerprint));
     }
 

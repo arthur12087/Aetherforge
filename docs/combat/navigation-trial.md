@@ -35,6 +35,12 @@ de 100 ms. O timeout de 2 s da busca ativa gera `NavigationBudgetExceeded` e
 preserva a fronteira para retomada explícita. Durante a seleção, o grupo fica
 em J0 sem rotas de entrada nem reservas.
 
+As chaves dos três pedidos vinculam todas as pernas, os custos e os diagnósticos
+de `NoPath` à mesma decisão. Uma mudança de chave reinicia a verificação no
+ramo preferido, a partir da primeira perna. O restore rejeita checkpoints da
+decisão em aberto com chaves divergentes. Um Hold de ambos os ramos só permite
+retomada explícita se os pedidos tiverem mudado.
+
 `tests/Aetherforge.NavigationChecks/MacroChecks.cs` reproduz escolha padrão,
 empate, N fechado, os dois fechados, timeout com S viável e invalidação de uma
 busca. A fixture de fechamento retira os nós do corredor do grafo de roteamento.

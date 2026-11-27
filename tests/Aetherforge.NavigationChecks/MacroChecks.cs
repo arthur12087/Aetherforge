@@ -3,12 +3,116 @@ using Aetherforge.Domain.NavigationTrial;
 
 internal static class MacroChecks
 {
-    public static object Run(Action<bool, string> check)
+    private static object RunInvalidations(TrialGrid open, TrialGrid northClosed, TrialGrid bothClosed,
+        Action<bool, string> check)
+    {
+        return new[]
+        {
+            Invalidation("active-leg", open, s => s.Leg >= 4 && s.PendingCount > 0, 1, TrialBranch.North, check),
+            Invalidation("between-legs", open, s => s.Leg == 4 && s.PendingCount == 0, 1, TrialBranch.North, check),
+            Invalidation("ready-to-commit", open, s => s.Leg == 8, 1, TrialBranch.North, check),
+            Invalidation("north-NoPath", northClosed, s => s.NorthFailure.Length > 0, 0, TrialBranch.South, check),
+            Invalidation("north-NoPath-before-Hold", bothClosed, s => s.NorthFailure.Length > 0, 0, null, check)
+        };
+    }
+
+    private static object Invalidation(string name, TrialGrid grid, Func<TrialMacroSearch, bool> atWindow,
+        int actorId, TrialBranch? expected, Action<bool, string> check)
+    {
+        const long step = 50000;
+        var sim = new TrialSimulation(grid);
+        var selection = sim.MacroSelection!;
+        while ((!selection.StartedUs.HasValue || !atWindow(selection)) &&
+            !selection.Choice.HasValue && sim.Hold == "" && sim.TimeUs < 20000000)
+            sim.Advance(step);
+        check(atWindow(selection) && !selection.Choice.HasValue && sim.Hold == "", $"{name}: injection window");
+        long invalidatedAt = sim.TimeUs;
+        int legBefore = selection.Leg;
+        string oldFailure = selection.NorthFailure;
+        var current = sim.Checkpoint();
+        var poses = sim.Actors.Select(a => a.At().ToString()).ToArray();
+
+        sim.Actors[actorId].RequestKey++;
+        RejectStaleCheckpoint(sim, check, name);
+        check(TrialSimulation.Restore(current, grid).Fingerprint == current.Fingerprint,
+            $"{name}: checkpoint with original requests still restores");
+
+        long nextRound = (sim.TimeUs + 99999) / 100000 * 100000;
+        do
+        {
+            sim.Advance(step);
+            check(!selection.Choice.HasValue && sim.Hold == "" && sim.Reservations.Count == 0 &&
+                sim.Actors.All(a => a.Arrived && a.Search == null) &&
+                poses.SequenceEqual(sim.Actors.Select(a => a.At().ToString())),
+                $"{name}: stale evidence authorizes no commitment, movement or Hold");
+        } while (sim.TimeUs <= nextRound && sim.Hold == "");
+        check(selection.Leg == 3 && selection.Candidate == TrialBranch.North && selection.CancelledBatches == 1 &&
+            selection.NorthFailure == "" && selection.SouthFailure == "", $"{name}: restart the whole proof");
+
+        int replaySteps = ReplayToOutcome(sim, check, name);
+        check(selection.Choice == expected && selection.CancelledBatches == 1, $"{name}: outcome uses current requests");
+        if (oldFailure.Length > 0)
+            check(selection.NorthFailure.Length > 0 && selection.NorthFailure != oldFailure,
+                $"{name}: fallback or Hold requires new NoPath evidence");
+        bool staleHoldResumed = false;
+        if (expected.HasValue)
+        {
+            check(sim.Phase == 8 && sim.Hold == "" && sim.Reservations.Count == 0, $"{name}: committed group reaches R3");
+        }
+        else
+        {
+            check(sim.Hold == "NavigationBlocked" && selection.SouthFailure.Contains("NoPath") && !sim.Resume(),
+                $"{name}: Hold with current evidence stays frozen");
+            sim.Actors[2].RequestKey++;
+            RejectStaleCheckpoint(sim, check, name + " after Hold");
+            check(sim.Resume() && sim.Hold == "" && selection.NorthFailure == "" && selection.SouthFailure == "",
+                $"{name}: explicit resume reopens a Hold whose orders were superseded");
+            replaySteps += ReplayToOutcome(sim, check, name + " after Hold");
+            check(sim.Hold == "NavigationBlocked" && selection.CancelledBatches == 2,
+                $"{name}: fresh NoPath evidence authorizes Hold again");
+            staleHoldResumed = true;
+        }
+        return new
+        {
+            name, actorId, invalidatedAt, legBefore, oldFailure, staleCheckpointRejected = true, replaySteps,
+            selection.CancelledBatches, choice = selection.Choice?.ToString(), selection.CommittedUs,
+            selection.NorthFailure, selection.SouthFailure, sim.TimeUs, sim.Phase, sim.Hold, staleHoldResumed
+        };
+    }
+
+    private static int ReplayToOutcome(TrialSimulation sim, Action<bool, string> check, string name)
+    {
+        var replay = TrialSimulation.Restore(sim.Checkpoint(), sim.Grid);
+        int steps = 0;
+        while (sim.Phase < 8 && sim.Hold == "" && steps < 500)
+        {
+            sim.Advance(50000);
+            replay.Advance(9001);
+            replay.Advance(16999);
+            replay.Advance(24000);
+            check(sim.Fingerprint == replay.Fingerprint, $"{name}: replay with current requests at {sim.TimeUs}");
+            steps++;
+        }
+        return steps;
+    }
+
+    private static void RejectStaleCheckpoint(TrialSimulation sim, Action<bool, string> check, string name)
+    {
+        var snapshot = sim.Checkpoint();
+        string before = snapshot.Fingerprint;
+        bool rejected = false;
+        try { TrialSimulation.Restore(snapshot, sim.Grid); }
+        catch (InvalidOperationException) { rejected = true; }
+        check(rejected && snapshot.Fingerprint == before && sim.Fingerprint == before,
+            $"{name}: stale snapshot is rejected atomically");
+    }
+
+    public static object Run(Action<bool, string> check, out object invalidations)
     {
         var open = new TrialGrid(new TrialMap());
         var northClosed = new TrialGrid(new TrialMap(), northOpen: false);
         var bothClosed = new TrialGrid(new TrialMap(), northOpen: false, southOpen: false);
-        return new[]
+        var scenarios = new[]
         {
             Scenario("default", new TrialSimulation(open), TrialBranch.North, "LowerReferenceCost", check),
             Scenario("tie", new TrialSimulation(open, 28000000, 28000000), TrialBranch.North, "NorthTieBreak", check),
@@ -17,6 +121,8 @@ internal static class MacroChecks
             Scenario("pending-timeout", new TrialSimulation(northClosed), TrialBranch.South, "PreferredUnavailable", check, timeout: true),
             Scenario("superseded", new TrialSimulation(open), TrialBranch.North, "LowerReferenceCost", check, invalidate: true)
         };
+        invalidations = RunInvalidations(open, northClosed, bothClosed, check);
+        return scenarios;
     }
 
     private static object Scenario(string name, TrialSimulation sim, TrialBranch? expected, string reason,

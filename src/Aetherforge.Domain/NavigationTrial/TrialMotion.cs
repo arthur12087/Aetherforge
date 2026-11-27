@@ -213,6 +213,7 @@ namespace Aetherforge.Domain.NavigationTrial
                 LastExpansions = 0;
                 if (TimeUs % 100000 == 0)
                 {
+                    selection.RestartIfRequestsChanged(Actors, TimeUs);
                     if (selection.Ready)
                     {
                         foreach (var actor in Actors) RequireRequestCapacity(actor);
@@ -258,7 +259,7 @@ namespace Aetherforge.Domain.NavigationTrial
                     if(Phase==1||Phase==2||Phase==8||Phase==9)foreach(var a in Actors)a.SafeAnchor=a.Anchor;
                     if (Phase == 3 && MacroSelection != null)
                     {
-                        MacroSelection.Begin(TimeUs);
+                        MacroSelection.Begin(TimeUs, Actors);
                         foreach (var actor in Actors) actor.Search = null;
                     }
                     else Request();
@@ -455,9 +456,13 @@ namespace Aetherforge.Domain.NavigationTrial
         public bool Resume()
         {
             if(Hold.Length==0)return false;
-            if (MacroSelection?.Reason == "BothUnavailable") return false;
+            if (Phase == 3 && MacroSelection is TrialMacroSearch selection && !selection.Choice.HasValue)
+            {
+                selection.RestartIfRequestsChanged(Actors, TimeUs);
+                if (selection.Reason == "BothUnavailable") return false;
+                selection.Resume(TimeUs);
+            }
             Hold="";_resumed=true;
-            if (Phase == 3 && MacroSelection?.Choice == null) MacroSelection?.Resume(TimeUs);
             foreach(var a in Actors){a.BlockedUs=0;a.PendingSince=TimeUs;}
             if(_regrouping){if(Actors.All(a=>a.Arrived))ResumeOriginalGoals();else _resumeAfterRegroup=true;}
             return true;

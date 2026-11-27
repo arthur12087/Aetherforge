@@ -111,8 +111,8 @@ var sliced=new TrialSimulation(calibratedGrid,TrialBranch.North);var slicedTimes
 while(!sliced.Complete&&sliced.Hold.Length==0&&slicedTicks++<3000){watch.Restart();sliced.Advance(50000);slicedTimes.Add(watch.Elapsed.TotalMilliseconds);}
 Check(sliced.Complete,"512-expansion alternative finishes without Pending timeout");
 var continuous=ContinuousChecks.Run(Check);
-var macro=MacroChecks.Run(Check);
-var report=new{passed=true,assertions,corrective,restore,continuous,macro,constructionMs=construction,geometryHash=map.Hash,results,
+var macro=MacroChecks.Run(Check,out var macroInvalidation);
+var report=new{passed=true,assertions,corrective,restore,continuous,macro,macroInvalidation,constructionMs=construction,geometryHash=map.Hash,results,
     frontierMs=new{p50=Percentile(frontierMs,.5),p95=Percentile(frontierMs,.95),p99=Percentile(frontierMs,.99),max=frontierMs.Max()},
     cloneRestoreMs=cloneMs,geometryQueriesMs=Stats(queryMs),sweptDiscMs=Stats(sweptMs),warmSearchRounds512Ms=Stats(searchMs),pendingCloneRestoreMs=Stats(pendingCloneMs),
     budget512=new{cache="fresh grid (cold first traversal)",complete=sliced.Complete,sliced.TimeUs,frontierMs=Stats(slicedTimes)},
