@@ -40,7 +40,9 @@ public partial class NavigationTrial : Node
             _interpolated=args.Contains("--interpolated");
             foreach(string a in args)if(a.StartsWith("--evidence="))_output=a.Substring(11);
             GetWindow().Size=_compact?new Vector2I(1000,320):new Vector2I(1160,880);
-            _grid=new TrialGrid(new TrialMap());_model=new TrialSimulation(_grid,args.Contains("--south")?TrialBranch.South:TrialBranch.North);
+            _grid = new TrialGrid(new TrialMap());
+            _model = args.Contains("--south") ? new TrialSimulation(_grid, TrialBranch.South)
+                : args.Contains("--north") ? new TrialSimulation(_grid, TrialBranch.North) : new TrialSimulation(_grid);
             // A full-width 976x180 frustum cannot retain this group at the 14m cap.
             // Keep the short height and letterbox the isolated trial horizontally.
             _container=new SubViewportContainer{Stretch=false};AddChild(_container);
@@ -132,7 +134,10 @@ public partial class NavigationTrial : Node
             if(!_rig.GeometryReady)return;
             if(!_finishing){_minimumBodyMargin=Math.Min(_minimumBodyMargin,_rig.MinBodyEdgePixels);_minimumQuadMargin=Math.Min(_minimumQuadMargin,_rig.MinQuadEdgePixels);}
             if(!_finishing){if(_rig.OffscreenAllies.Length>0)_offscreenPlateFrames++;if(_rig.OffscreenBodies.Length>0)_offscreenBodyFrames++;}
-            _status.Text=$"C3-A  {_model.Branch}  fornalha-c1/r1  t={_model.TimeUs/1e6:0.00}s  fase={_model.Phase}  {_model.Hold}\n"+
+            string branch = _model.MacroSelection is { } selection
+                ? selection.Choice?.ToString() ?? $"J0 {selection.Reason}"
+                : _model.Branch.ToString();
+            _status.Text=$"C3-A  {branch}  fornalha-c1/r1  t={_model.TimeUs/1e6:0.00}s  fase={_model.Phase}  {_model.Hold}\n"+
                 $"{string.Join(" / ",_model.Actors.Select(a=>a.State))}  reserva=[{string.Join(',',_model.Reservations)}]  Space pausa · C checkpoint · R restore · Tab N/S";
             _indicator.Text=$"viewport {_viewport.Size.X}×{_viewport.Size.Y} · extensão {_rig.Extent:0.00}m · "+
                 (_rig.ObjectiveOffscreen?$"Objetivo fora do quadro: {_rig.ObjectiveDirection} · {_model.Actors[0].Goal}":"Objetivo enquadrado")+
@@ -188,7 +193,12 @@ public partial class NavigationTrial : Node
                 if(DisplayServer.GetName()!="headless")
                 { await ToSignal(RenderingServer.Singleton,RenderingServer.SignalName.FramePostDraw);GetViewport().GetTexture().GetImage().SavePng(Path.Combine(_output,label+".png")); }
             }
-            _samples.Add(new{label,_frame,_model.TimeUs,_model.Phase,_model.Paused,_model.Hold,branch=_model.Branch.ToString(),viewport=new[]{_viewport.Size.X,_viewport.Size.Y},extent=_rig.Extent,
+            var selection = _model.MacroSelection;
+            _samples.Add(new{label,_frame,_model.TimeUs,_model.Phase,_model.Paused,_model.Hold,
+                branch=selection == null ? _model.Branch.ToString() : selection.Choice?.ToString(),
+                macro=selection == null ? null : new { selection.NorthCost, selection.SouthCost, selection.Reason, selection.StartedUs,
+                    selection.CommittedUs, pathCosts=selection.PathCosts() },
+                viewport=new[]{_viewport.Size.X,_viewport.Size.Y},extent=_rig.Extent,
                 _rig.ObjectiveOffscreen,_rig.OffscreenAllies,_rig.OffscreenBodies,reservations=_model.Reservations.ToArray(),actors=_model.Actors.Select(a=>new{a.Id,x=a.At().MetresX,z=a.At().MetresZ,a.Index,a.State}).ToArray()});
             _samples.Add(new{geometry=label,_rig.MinBodyEdgePixels,_rig.MinQuadEdgePixels,_rig.BodyVertexCount,_rig.QuadVertexCount,_rig.BindCount,
                 presented=_actors.Select(a=>new{x=a.Position.X,z=a.Position.Z,yaw=a.Rotation.Y}).ToArray()});

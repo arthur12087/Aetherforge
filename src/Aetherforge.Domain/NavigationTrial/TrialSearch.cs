@@ -7,6 +7,161 @@ namespace Aetherforge.Domain.NavigationTrial
     public enum TrialBranch { North, South }
     public enum TrialSearchStatus { Pending, Found, NoPath }
 
+    // Preflight J0 -> R3 in the same ordered legs and with the same destination
+    // reservations as marching. These paths are evidence, never live actor routes.
+    public sealed class TrialMacroSearch
+    {
+        private const int FirstLeg = 3, LastLeg = 7;
+        private readonly TrialBranch _preferred;
+        private TrialSearch[] _probes = Array.Empty<TrialSearch>();
+        private int _cursor;
+        private long _pendingSince;
+        private long[] _costs = new long[3];
+
+        public long NorthCost { get; }
+        public long SouthCost { get; }
+        public TrialBranch Candidate { get; private set; }
+        public TrialBranch? Choice { get; private set; }
+        public int Leg { get; private set; } = FirstLeg;
+        public long? StartedUs { get; private set; }
+        public long? CommittedUs { get; private set; }
+        public string NorthFailure { get; private set; } = "";
+        public string SouthFailure { get; private set; } = "";
+        public int CancelledBatches { get; private set; }
+        public int PendingCount => _probes.Count(probe => probe.Status == TrialSearchStatus.Pending);
+        public string Reason => Choice.HasValue
+            ? Choice != _preferred ? "PreferredUnavailable" : NorthCost == SouthCost ? "NorthTieBreak" : "LowerReferenceCost"
+            : NorthFailure.Length > 0 && SouthFailure.Length > 0 ? "BothUnavailable" : StartedUs.HasValue ? "Checking" : "AwaitingJ0";
+        public long[] PathCosts() => Choice.HasValue ? (long[])_costs.Clone() : Array.Empty<long>();
+        internal bool Ready => Leg > LastLeg;
+
+        internal TrialMacroSearch(long northCost, long southCost)
+        {
+            if (northCost <= 0) throw new ArgumentOutOfRangeException(nameof(northCost));
+            if (southCost <= 0) throw new ArgumentOutOfRangeException(nameof(southCost));
+            NorthCost = northCost;
+            SouthCost = southCost;
+            Candidate = _preferred = northCost <= southCost ? TrialBranch.North : TrialBranch.South;
+        }
+
+        internal void Begin(long now) => StartedUs = now;
+
+        internal void Commit(long now)
+        {
+            Choice = Candidate;
+            CommittedUs = now;
+        }
+
+        internal void Resume(long now) => _pendingSince = now;
+
+        internal (int Expansions, string Hold) Advance(TrialGrid grid, TrialActor[] actors, long now, int budget)
+        {
+            if (Enumerable.Range(0, _probes.Length).Any(i => _probes[i].RequestKey != actors[i].RequestKey))
+            {
+                // No partial result of the superseded batch may authorize the next leg.
+                _probes = Array.Empty<TrialSearch>();
+                _cursor = 0;
+                CancelledBatches++;
+            }
+            if (_probes.Length == 0)
+            {
+                var goals = actors.Select(actor => TrialSimulation.GoalAt(Candidate, Leg, actor.Id)).ToArray();
+                _probes = actors.Select(actor => new TrialSearch(grid,
+                    Leg == FirstLeg ? actor.Anchor : TrialSimulation.GoalAt(Candidate, Leg - 1, actor.Id),
+                    goals[actor.Id], Candidate, actor.RequestKey, goals.Take(actor.Id).ToArray())).ToArray();
+                _pendingSince = now;
+            }
+
+            int expansions = 0, idle = 0;
+            int failure = Array.FindIndex(_probes, probe => probe.Status == TrialSearchStatus.NoPath);
+            while (failure < 0 && expansions < budget && idle < _probes.Length)
+            {
+                int index = _cursor;
+                var probe = _probes[index];
+                _cursor = (_cursor + 1) % _probes.Length;
+                if (probe.Status != TrialSearchStatus.Pending)
+                {
+                    idle++;
+                    continue;
+                }
+                expansions += probe.Expand(grid, 1);
+                if (probe.Status == TrialSearchStatus.NoPath) failure = index;
+                idle = 0;
+            }
+
+            if (failure >= 0)
+            {
+                var diagnostic = $"leg={Leg},actor={actors[failure].Id},NoPath,t={now}";
+                if (Candidate == TrialBranch.North) NorthFailure = diagnostic;
+                else SouthFailure = diagnostic;
+                _probes = Array.Empty<TrialSearch>();
+                if (Candidate != _preferred) return (expansions, "NavigationBlocked");
+                Candidate = Candidate == TrialBranch.North ? TrialBranch.South : TrialBranch.North;
+                Leg = FirstLeg;
+                _cursor = 0;
+                Array.Clear(_costs, 0, _costs.Length);
+            }
+            else if (PendingCount == 0)
+            {
+                for (int i = 0; i < _probes.Length; i++) _costs[i] += _probes[i].Cost;
+                Leg++;
+                _probes = Array.Empty<TrialSearch>();
+            }
+            else if (now - _pendingSince >= 2000000)
+            {
+                return (expansions, "NavigationBudgetExceeded");
+            }
+            return (expansions, "");
+        }
+
+        internal TrialMacroSearch Clone()
+        {
+            var copy = (TrialMacroSearch)MemberwiseClone();
+            copy._costs = (long[])_costs.Clone();
+            copy._probes = _probes.Select(probe => probe.Clone()).ToArray();
+            return copy;
+        }
+
+        internal void Validate(TrialGrid grid, TrialActor[] actors, int phase, TrialBranch branch, long now,
+            string hold, int reservationCount)
+        {
+            void Require(bool valid)
+            {
+                if (!valid) throw new InvalidOperationException("Invalid J0 selection checkpoint");
+            }
+            Require(Leg >= FirstLeg && Leg <= LastLeg + 1 && _costs.Length == actors.Length &&
+                _costs.All(cost => cost >= 0) && _cursor >= 0 && _cursor < actors.Length && CancelledBatches >= 0);
+            Require((phase >= FirstLeg) == StartedUs.HasValue && (!StartedUs.HasValue || StartedUs <= now));
+            Require(Choice.HasValue == CommittedUs.HasValue &&
+                (!Choice.HasValue || Ready && Choice == Candidate && branch == Choice && StartedUs <= CommittedUs && CommittedUs <= now));
+            Require(phase <= FirstLeg || Choice.HasValue);
+            bool preferredFailed = (_preferred == TrialBranch.North ? NorthFailure : SouthFailure).Length > 0;
+            bool alternateFailed = (_preferred == TrialBranch.North ? SouthFailure : NorthFailure).Length > 0;
+            Require(preferredFailed == (Candidate != _preferred) &&
+                (!alternateFailed || preferredFailed && !Choice.HasValue && hold == "NavigationBlocked"));
+            if (!StartedUs.HasValue || Choice.HasValue) Require(_probes.Length == 0);
+            if (phase == FirstLeg && !Choice.HasValue)
+                Require(reservationCount == 0 && actors.All(actor => actor.Arrived && actor.Search == null &&
+                    actor.Anchor.Equals(TrialSimulation.GoalAt(TrialBranch.North, FirstLeg - 1, actor.Id))));
+            if (hold == "NavigationBudgetExceeded" && phase == FirstLeg && !Choice.HasValue) Require(PendingCount > 0);
+            if (_probes.Length == 0) return;
+            Require(_probes.Length == actors.Length && !Ready && PendingCount > 0 && _pendingSince >= StartedUs && _pendingSince <= now);
+            for (int i = 0; i < _probes.Length; i++)
+            {
+                var probe = _probes[i];
+                var from = Leg == FirstLeg ? actors[i].Anchor : TrialSimulation.GoalAt(Candidate, Leg - 1, i);
+                Require(probe.Start.Equals(from) && probe.Status != TrialSearchStatus.NoPath &&
+                    probe.HasReservedGoals(Enumerable.Range(0, i).Select(id => TrialSimulation.GoalAt(Candidate, Leg, id))));
+                probe.Validate(grid, Candidate, actors[i].RequestKey, TrialSimulation.GoalAt(Candidate, Leg, i));
+            }
+        }
+
+        internal string Fingerprint =>
+            $"{NorthCost}:{SouthCost}:{Candidate}:{Choice}:{Leg}:{StartedUs}:{CommittedUs}:{NorthFailure}:{SouthFailure}:" +
+            $"{CancelledBatches}:{_cursor}:{_pendingSince}:{string.Join(",", _costs)}:" +
+            string.Join("|", _probes.Select(probe => probe.Fingerprint));
+    }
+
     public sealed class TrialGrid
     {
         private static readonly int[] Dx={1,0,-1,0,1,-1,-1,1}, Dz={0,1,0,-1,1,1,-1,-1};
@@ -14,15 +169,19 @@ namespace Aetherforge.Domain.NavigationTrial
         public readonly TrialMap Map;
         private readonly bool[] _mask=new bool[Count];
         private readonly Dictionary<long,bool> _edges=new Dictionary<long,bool>();
+        private readonly bool _northOpen, _southOpen;
         public long EdgeCacheHits { get; private set; }
-        public TrialGrid(TrialMap map)
+        public TrialGrid(TrialMap map, bool northOpen = true, bool southOpen = true)
         {
             Map=map;
+            _northOpen = northOpen;
+            _southOpen = southOpen;
             for(int n=0;n<Count;n++) _mask[n]=map.Clear(Point(n));
         }
         public static TrialPoint Point(int n) => new TrialPoint(50000+(n%Width)*100000,50000+(n/Width)*100000);
         public bool Allowed(int n, TrialBranch branch) => n>=0 && n<Count && _mask[n] &&
-            !(Point(n).X>=23000000 && Point(n).X<=31000000 && (branch==TrialBranch.North ? Point(n).Z<20000000 : Point(n).Z>8000000));
+            (Point(n).X<23000000 || Point(n).X>31000000 ||
+                (branch==TrialBranch.North ? _northOpen && Point(n).Z>=20000000 : _southOpen && Point(n).Z<=8000000));
         public IEnumerable<int> Connect(TrialPoint p,TrialBranch branch)
         {
             int ix=(int)((p.X-50000)/100000), iz=(int)((p.Z-50000)/100000);
@@ -93,6 +252,7 @@ namespace Aetherforge.Domain.NavigationTrial
         private TrialPoint[] _reserved;
         private TrialRect? _area;
         public int OpenCount => _heap.Count;
+        internal bool HasReservedGoals(IEnumerable<TrialPoint> goals) => !_area.HasValue && _reserved.SequenceEqual(goals);
         public TrialSearch(TrialGrid grid,TrialPoint start,TrialPoint destination,TrialBranch branch,long requestKey,TrialPoint[]? reserved=null,TrialRect? area=null)
         {
             Start=start; Destination=destination; Branch=branch; RequestKey=requestKey;

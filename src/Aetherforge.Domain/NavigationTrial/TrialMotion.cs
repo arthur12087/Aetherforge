@@ -120,6 +120,7 @@ namespace Aetherforge.Domain.NavigationTrial
         private PairCertificate?[,] _pairCertificates=new PairCertificate?[3,3];
         public readonly TrialGrid Grid;
         public TrialBranch Branch { get; private set; }
+        public TrialMacroSearch? MacroSelection { get; private set; }
         public TrialActor[] Actors { get; private set; }
         public long TimeUs { get; private set; }
         private long _inputUs;
@@ -147,13 +148,36 @@ namespace Aetherforge.Domain.NavigationTrial
         private bool _regroupRequested,_regrouping,_resumeAfterRegroup;
         private long _regroupUs;
         private TrialPoint[] _originalGoals=Array.Empty<TrialPoint>();
+        private static readonly TrialPoint[] NorthStops = CreateStops(20.8m), SouthStops = CreateStops(6m);
+
+        private static TrialPoint[] CreateStops(decimal bendZ) => new[]
+        {
+            TrialPoint.M(11,18), TrialPoint.M(17,8), TrialPoint.M(21,14),
+            TrialPoint.M(21,bendZ), TrialPoint.M(23.6m,bendZ), TrialPoint.M(30.4m,bendZ), TrialPoint.M(33,bendZ),
+            TrialPoint.M(33,14), TrialPoint.M(41.5m,14), TrialPoint.M(50,14)
+        };
+
+        private static TrialPoint[] Stops(TrialBranch branch) => branch == TrialBranch.North ? NorthStops : SouthStops;
+
+        internal static TrialPoint GoalAt(TrialBranch branch, int phase, int actor)
+        {
+            var goal = Stops(branch)[phase];
+            bool lane = branch == TrialBranch.North && phase >= 3 && phase <= 6;
+            return new TrialPoint(goal.X - (lane ? actor * 1000000 : actor == 0 ? 0 : 1000000),
+                goal.Z + (lane ? 0 : actor == 1 ? 800000 : actor == 2 ? -800000 : 0));
+        }
+
+        public TrialSimulation(TrialGrid grid) : this(grid, 25600000, 28000000) { }
+
+        public TrialSimulation(TrialGrid grid, long northCost, long southCost) : this(grid, TrialBranch.North)
+        {
+            MacroSelection = new TrialMacroSearch(northCost, southCost);
+        }
+
         public TrialSimulation(TrialGrid grid,TrialBranch branch)
         {
             Grid=grid;Branch=branch;
-            _stops=new[]{TrialPoint.M(11,18),TrialPoint.M(17,8),TrialPoint.M(21,14),
-                TrialPoint.M(21,branch==TrialBranch.North?20.8m:6),TrialPoint.M(23.6m,branch==TrialBranch.North?20.8m:6),
-                TrialPoint.M(30.4m,branch==TrialBranch.North?20.8m:6),TrialPoint.M(33,branch==TrialBranch.North?20.8m:6),
-                TrialPoint.M(33,14),TrialPoint.M(41.5m,14),TrialPoint.M(50,14)};
+            _stops=(TrialPoint[])Stops(branch).Clone();
             Actors=new[]{new TrialActor{Id=0,Anchor=TrialPoint.M(4,14)},new TrialActor{Id=1,Anchor=TrialPoint.M(3,15)},new TrialActor{Id=2,Anchor=TrialPoint.M(3,13)}};
             foreach(var a in Actors)a.SafeAnchor=a.Anchor;
             for(int i=0;i<3;i++)for(int j=0;j<3;j++)_pairBounds[i,j]=i==j?0:long.MaxValue;
@@ -163,12 +187,7 @@ namespace Aetherforge.Domain.NavigationTrial
         {
             if(Complete)return;
             foreach(var a in Actors)RequireRequestCapacity(a);
-            foreach(var a in Actors)
-            {
-                var goal=_stops[Phase];
-                bool lane=Branch==TrialBranch.North && Phase>=3 && Phase<=6;
-                a.Goal=new TrialPoint(goal.X-(lane?a.Id*1000000:a.Id==0?0:1000000),goal.Z+(lane?0:a.Id==1?800000:a.Id==2?-800000:0));
-            }
+            foreach(var a in Actors)a.Goal=GoalAt(Branch,Phase,a.Id);
             foreach(var a in Actors)
             {
                 a.Search=new TrialSearch(Grid,a.Anchor,a.Goal,Branch,NextRequest(a),Actors.Where(b=>b.Id<a.Id).Select(b=>b.Goal).ToArray());
@@ -189,6 +208,37 @@ namespace Aetherforge.Domain.NavigationTrial
         private void Tick()
         {
             _motion=new List<MotionSpan>();
+            if (Phase == 3 && MacroSelection is TrialMacroSearch selection && !selection.Choice.HasValue)
+            {
+                LastExpansions = 0;
+                if (TimeUs % 100000 == 0)
+                {
+                    if (selection.Ready)
+                    {
+                        foreach (var actor in Actors) RequireRequestCapacity(actor);
+                        if (Branch != selection.Candidate)
+                        {
+                            _pairCertificates = new PairCertificate?[3, 3];
+                            for (int i = 0; i < Actors.Length; i++)
+                                for (int j = 0; j < Actors.Length; j++)
+                                    _pairBounds[i, j] = i == j ? 0 : long.MaxValue;
+                        }
+                        Branch = selection.Candidate;
+                        _stops = (TrialPoint[])Stops(Branch).Clone();
+                        selection.Commit(TimeUs);
+                        Request();
+                    }
+                    else
+                    {
+                        (LastExpansions, Hold) = selection.Advance(Grid, Actors, TimeUs, Budget);
+                    }
+                }
+                if (!selection.Choice.HasValue)
+                {
+                    if (Hold.Length == 0) TimeUs += 50000;
+                    return;
+                }
+            }
             if(_regroupRequested){_regroupRequested=false;StartRegroup();}
             if(TimeUs%100000==0) SearchRound();
             if(Hold.Length>0)return;
@@ -202,7 +252,17 @@ namespace Aetherforge.Domain.NavigationTrial
             if(Actors.All(a=>a.Arrived))
             {
                 if(_regrouping){if(_resumeAfterRegroup)ResumeOriginalGoals();}
-                else {Phase++;if(Phase==1||Phase==2||Phase==8||Phase==9)foreach(var a in Actors)a.SafeAnchor=a.Anchor;Request();}
+                else
+                {
+                    Phase++;
+                    if(Phase==1||Phase==2||Phase==8||Phase==9)foreach(var a in Actors)a.SafeAnchor=a.Anchor;
+                    if (Phase == 3 && MacroSelection != null)
+                    {
+                        MacroSelection.Begin(TimeUs);
+                        foreach (var actor in Actors) actor.Search = null;
+                    }
+                    else Request();
+                }
             }
         }
         private void SearchRound()
@@ -395,7 +455,9 @@ namespace Aetherforge.Domain.NavigationTrial
         public bool Resume()
         {
             if(Hold.Length==0)return false;
+            if (MacroSelection?.Reason == "BothUnavailable") return false;
             Hold="";_resumed=true;
+            if (Phase == 3 && MacroSelection?.Choice == null) MacroSelection?.Resume(TimeUs);
             foreach(var a in Actors){a.BlockedUs=0;a.PendingSince=TimeUs;}
             if(_regrouping){if(Actors.All(a=>a.Arrived))ResumeOriginalGoals();else _resumeAfterRegroup=true;}
             return true;
@@ -403,6 +465,7 @@ namespace Aetherforge.Domain.NavigationTrial
         public TrialSimulation Checkpoint() {
             var c=(TrialSimulation)MemberwiseClone();c.Actors=Actors.Select(a=>a.Clone()).ToArray();c.Reservations=new List<int>(Reservations);c._stops=(TrialPoint[])_stops.Clone();c._pairBounds=(long[,])_pairBounds.Clone();c._originalGoals=(TrialPoint[])_originalGoals.Clone();
             c._pairCertificates=(PairCertificate?[,])_pairCertificates.Clone();
+            c.MacroSelection=MacroSelection?.Clone();
             c._motion=_motion.Select(s=>new MotionSpan{Start=s.Start,Duration=s.Duration,From=(TrialRational[])s.From.Clone(),To=(TrialRational[])s.To.Clone()}).ToList();return c;
         }
         public static TrialSimulation Restore(TrialSimulation checkpoint,TrialGrid grid,long generation=1) {
@@ -427,6 +490,7 @@ namespace Aetherforge.Domain.NavigationTrial
             Require(Reservations.Count<=3&&Reservations.Distinct().Count()==Reservations.Count&&Reservations.All(id=>id>=0&&id<3));
             Require(Reservations.Count==0?ReservationDirection==0:Branch==TrialBranch.North&&Math.Abs(ReservationDirection)==1);
             Require(PeakReservations>=Reservations.Count&&PeakReservations<=3&&CohesionWaits>=0&&CollisionWaits>=0&&LastExpansions>=0&&LastExpansions<=8192);
+            MacroSelection?.Validate(Grid,Actors,Phase,Branch,TimeUs,Hold,Reservations.Count);
             for(int i=0;i<3;i++)
             {
                 var a=Actors[i];
@@ -469,6 +533,7 @@ namespace Aetherforge.Domain.NavigationTrial
         }
         public string Fingerprint => $"{Grid.Map.Hash}:{MapGeneration}:{TimeUs}:{_inputUs}:{Phase}:{Branch}:{Hold}:{Paused}:{_cursor}:{ReservationDirection}:{string.Join(",",Reservations)}:{Budget}:{Obstructed}:{_resumed}:{LeashedActor}:{_leashArea.Id}:{DelayedActor}:{DelayUntilUs}:"+
             $"{_regroupRequested}:{_regrouping}:{_resumeAfterRegroup}:{_regroupUs}:"+string.Join(";",_originalGoals)+":"+string.Join(",",_pairBounds.Cast<long>())+":"+string.Join("|",Actors.Select(a=>$"{a.Id}:{a.At()}:{a.Heading}:{a.Goal}:{a.SafeAnchor}:{a.Index}:{a.SegmentUs}:{a.PendingSince}:{a.RequestKey}:{a.State}:{a.BlockedUs}:{a.Recovery}:{a.Reversing}:{a.ReplanTail}:{a.LeashReturning}:"+
-                a.WaitUs+":"+string.Join(";",a.Route)+":"+a.Search?.Fingerprint));
+                a.WaitUs+":"+string.Join(";",a.Route)+":"+a.Search?.Fingerprint))+
+            (MacroSelection == null ? "" : "|J0:" + MacroSelection.Fingerprint);
     }
 }

@@ -12,12 +12,38 @@ Após `scripts/Setup.ps1 -SkipAssets` e `scripts/Build.ps1`, na raiz:
 $env:DOTNET_ROOT = (Resolve-Path .tools/dotnet).Path
 $godot = (Get-ChildItem .tools/godot -Recurse -Filter '*_console.exe' | Select-Object -First 1).FullName
 & $godot --path src/Aetherforge.Client res://NavigationTrial.tscn
-# Acrescentar -- --south para executar a testemunha do outro contorno.
+# Acrescentar -- --north ou -- --south para forçar uma testemunha.
 ```
 
 Espaço pausa; C cria checkpoint volátil; R restaura; Tab reinicia o ensaio no
 outro contorno. Esses controles pertencem somente à janela da cena de ensaio.
 Não há dano, inimigos de produção, recompensa, save ou troca da entrada normal.
+
+### Seleção macro em J0
+
+A cena começa em modo automático. Em J0 o grupo aguarda enquanto o A* do ensaio
+valida os trechos ordenados até R3 para Guarda, DPS e Suporte. Cada trecho usa
+os conectores, a restrição de ramo e os discos dos destinos prioritários que a
+marcha usa. O custo de referência é 25,6 m para N e 28 m para S, com desempate
+para N. Os custos A* registrados por ator medem os trechos aprovados.
+
+O grupo publica um único compromisso e segue nesse ramo até R3. Uma prova de
+`NoPath` no ramo preferido abre a avaliação do seguinte. Duas provas de
+`NoPath` deixam o grupo em `NavigationBlocked`, com ramo, trecho, ator e tempo
+no diagnóstico. Buscas ainda pendentes compartilham 512 expansões por rodada
+de 100 ms. O timeout de 2 s da busca ativa gera `NavigationBudgetExceeded` e
+preserva a fronteira para retomada explícita. Durante a seleção, o grupo fica
+em J0 sem rotas de entrada nem reservas.
+
+`tests/Aetherforge.NavigationChecks/MacroChecks.cs` reproduz escolha padrão,
+empate, N fechado, os dois fechados, timeout com S viável e invalidação de uma
+busca. A fixture de fechamento retira os nós do corredor do grafo de roteamento.
+`checks.json` registra a sequência, custos, causa, posições e reservas até R3
+ou Hold. O teste compara partições de Advance após restaurar checkpoints
+antes, durante e após a escolha. Use `scripts/Test-NavigationTrial.ps1` para o
+smoke automático e acrescente `-North` ou `-South` para as testemunhas
+explícitas. R71-1 permanece a ressalva de resíduo terminal descrita no relatório
+de câmera e no parecer GAMELAB-71.
 
 ### Incremento visual após 52267cb — referência elevada aprovada
 
@@ -158,9 +184,8 @@ máscara/grade aparece separado. Não prometer 30/60 FPS pelo orçamento lógico
 
 O ensaio torna explícitas estas diferenças que exigem revisão antes de C3-B:
 
-- N e S são testemunhas selecionadas por comando. Ainda falta o selecionador
-  macro que verifica disponibilidade, compara 25,6/28 m e troca o grupo de ramo
-  automaticamente após falha. Não apresentar `--south` como prova desse fallback.
+- A escolha macro cobre a janela em J0. Recuperação com retorno automático
+  ordenado depois de entrar em N pertence ao próximo recorte.
 - O swept-disc rejeita conservadoramente a intenção inteira quando há contato;
   não calcula ainda o último microssegundo válido/normal/ObstacleId de FirstContact.
   Segurança e progresso das fixtures passaram; a equivalência temporal completa

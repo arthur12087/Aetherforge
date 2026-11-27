@@ -1,5 +1,6 @@
-param([switch]$Screenshots,[switch]$South,[switch]$Compact,[switch]$SkipChecks,[switch]$SkipBuild,[switch]$Interpolated,[string]$OutputDirectory='artifacts/navigation/render')
+param([switch]$Screenshots,[switch]$South,[switch]$Compact,[switch]$SkipChecks,[switch]$SkipBuild,[switch]$Interpolated,[string]$OutputDirectory='artifacts/navigation/render',[switch]$North)
 $ErrorActionPreference='Stop'
+if($North -and $South){throw 'Choose one explicit branch'}
 . (Join-Path $PSScriptRoot 'Environment.ps1')
 $qa=Join-Path $projectRoot $OutputDirectory
 New-Item -ItemType Directory -Force $qa | Out-Null
@@ -26,6 +27,7 @@ if((Get-Content (Join-Path $qa 'import-engine.log') -Raw) -match 'ERROR:|Excepti
 $arguments=@('--path',('"'+$clientDir+'"'),'--log-file',('"'+(Join-Path $qa 'engine.log')+'"'),'res://NavigationTrial.tscn','--','--trial-check',('"--evidence='+$qa+'"'))
 if(!$Screenshots){$arguments=@('--headless')+$arguments}
 if($South){$arguments+='--south'}
+if($North){$arguments+='--north'}
 if($Compact){$arguments+='--compact'}
 if($Interpolated){$arguments+='--interpolated'}
 $child=Start-Process $godotRuntimeExe -ArgumentList $arguments -WorkingDirectory $projectRoot -WindowStyle Hidden -PassThru -RedirectStandardOutput (Join-Path $qa 'runtime.log') -RedirectStandardError (Join-Path $qa 'runtime.err.log')
@@ -40,5 +42,9 @@ try{
     }
     $render=Get-Content (Join-Path $qa 'render.json') -Raw | ConvertFrom-Json
     if(!$render.passed -or !$render.checkpointVerified -or !$render.transitionsVerified){throw 'Missing navigation smoke JSON evidence'}
+    $completed=@($render.samples | Where-Object label -eq 'complete')
+    $expectedBranch=if($South){'South'}else{'North'}
+    if($completed.Count -ne 1 -or $completed[0].branch -ne $expectedBranch){throw 'Unexpected navigation branch'}
+    if(!$North -and !$South -and $completed[0].macro.Reason -ne 'LowerReferenceCost'){throw 'Missing automatic J0 selection'}
     Write-Host 'NAVIGATION TRIAL RENDER PASS'
 }finally{if(!$child.HasExited){Stop-Process -Id $child.Id}}
