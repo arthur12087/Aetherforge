@@ -18,7 +18,7 @@ public sealed partial class ExpeditionSimulation
         internal ExpeditionActionProfile Profile;
         internal TrialPoint Spawn;
         internal TrialPoint Objective;
-        internal bool Settled, Returning;
+        internal bool Settled, Returning, Cancelled;
         internal long Heading, Ready, NoTargetSince = -1, BlockedSince = -1, PostSince, CommittedUntil, SearchKey;
         internal int TurnGoal, Focus = -1, PostFocus = -1, Swings;
         internal TrialSearch? Search;
@@ -310,7 +310,7 @@ public sealed partial class ExpeditionSimulation
         }
         var action = new ExpeditionSpatialAction(checked(++combat.ActionSequence), source, actor.Focus, profile, power, state.Now);
         actor.Action = action;
-        actor.Settled = false;
+        actor.Settled = actor.Cancelled = false;
         if (infusion) state.HealReady = action.NextEligibleUs;
         else actor.Ready = action.NextEligibleUs;
         if (source >= FirstHostile) actor.Swings = checked(actor.Swings + 1);
@@ -421,7 +421,7 @@ public sealed partial class ExpeditionSimulation
         if (!actor.Pending) return;
         float hp = Hp(actor.Action!.Target);
         EmitSpatial("ActionCancelled", actor.Action, reason, hp, hp);
-        actor.Settled = true;
+        actor.Settled = actor.Cancelled = true;
     }
 
     private void CancelSpatialActions(string reason)

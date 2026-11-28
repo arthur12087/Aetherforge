@@ -60,6 +60,7 @@ public partial class ExpeditionStage : SubViewportContainer
         internal double At;
         internal float Life;
         internal string Kind = "";
+        internal bool Party;
     }
 
     public void Bind(ExpeditionSimulation simulation)
@@ -91,21 +92,25 @@ public partial class ExpeditionStage : SubViewportContainer
             KeepAspect = Camera3D.KeepAspectEnum.Height, Size = 5.6f, Near = .1f, Far = 65, Current = true
         };
         _world.AddChild(_camera);
-        for (int i = 0; i < ModuleCount; i++) _modules.Add(BuildModule(i));
+        bool spatial = _simulation?.Ruleset == ExpeditionRuleset.SpatialC2;
+        if (spatial) BuildSpatialMap();
+        else for (int i = 0; i < ModuleCount; i++) _modules.Add(BuildModule(i));
         string[] kinds = { "guard", "gunner", "healer" };
         for (int i = 0; i < _party.Length; i++)
         {
             _party[i] = new ExpeditionActor { Name = "Party_" + kinds[i] };
-            _world.AddChild(_party[i]); _party[i].Build(_geometry, kinds[i], i);
+            _world.AddChild(_party[i]); _party[i].Build(_geometry, kinds[i], i, spatial);
         }
         _vitals = new ExpeditionVitals
         {
             Name = "ActorVitals", DetailedHud = DetailedHud, SelectedMemberIndex = SelectedMemberIndex
         };
-        _vitals.Bind(_simulation, _camera, _viewport, _party, _enemies); AddChild(_vitals);
+        if (_simulation != null) _vitals.Bind(_simulation, _camera, _viewport, _party, _enemies);
+        AddChild(_vitals);
         Resized += ResizeViewport;
         ResizeViewport();
         if (_simulation == null) GD.PushWarning("ExpeditionStage needs Bind(simulation) before AddChild.");
+        else if (spatial) SetProcess(false);
         else Sample();
     }
 
@@ -120,7 +125,7 @@ public partial class ExpeditionStage : SubViewportContainer
         if (_viewport == null) return;
         // Stretch owns the direct SubViewport size; changing it manually is rejected by Godot.
         // Only adapt camera framing to the effective Control rect here.
-        if (_camera != null)
+        if (_camera != null && _simulation?.Ruleset != ExpeditionRuleset.SpatialC2)
         {
             float aspect = Math.Max(.6f, Size.X / Math.Max(2, Size.Y));
             // Fit the whole formation and an encounter even in a narrower embedded review panel.

@@ -370,14 +370,16 @@ public sealed partial class ExpeditionSimulation
             {
                 var actor = state.Combat.Actors[i];
                 actors.Add(new ExpeditionSpatialActor(i, state.EncounterId, actor.Motion.At(),
-                    TrialYaw.Millidegrees(actor.Heading), actor.Action, actor.Settled, actor.Ready, actor.Swings));
+                    TrialYaw.Millidegrees(actor.Heading), actor.Action, actor.Settled, actor.Ready, actor.Swings, actor.Cancelled,
+                    !actor.Motion.Removed && (state.Combat.MoveMask & (1 << i)) != 0));
             }
         else if (state.March != null)
         {
             foreach (var actor in state.March.Actors)
             {
                 int heading = TrialYaw.Bearing(new TrialRational(new TrialPoint(0, 0)), new TrialRational(actor.Heading));
-                actors.Add(new ExpeditionSpatialActor(actor.Id, state.EncounterId, actor.At(), heading, null, false, 0, 0));
+                actors.Add(new ExpeditionSpatialActor(actor.Id, state.EncounterId, actor.At(), heading, null, false, 0, 0,
+                    moving: !actor.Removed && actor.Index < actor.Route.Count));
             }
             for (int i = 0; i < _enemies.Count; i++)
                 actors.Add(new ExpeditionSpatialActor(i + 3, state.EncounterId, new TrialRational(SpatialSpawns[StageIndex][i]),

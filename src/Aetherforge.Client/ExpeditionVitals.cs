@@ -11,11 +11,27 @@ using System.Globalization;
 public partial class ExpeditionVitals : Control
 {
     private const int ActorLimit = 5, NumberLimit = 10;
+    private const int LegacyNumberCandidates = 20, SpatialNumberCandidates = 32;
     private const double NumberLife = .65;
     private ExpeditionSimulation _simulation = null!;
     private Camera3D _camera = null!;
     private SubViewport _viewport = null!;
     private Control _stage = null!;
+    private PresentationBatch? _spatial;
+    private double PresentationElapsed => _spatial == null ? _simulation.Elapsed : _spatial.VisualUs / 1e6;
+
+    internal void RefreshSpatial(PresentationBatch batch)
+    {
+        _spatial = batch;
+        Refresh();
+    }
+
+    internal IEnumerable<(int Id, int Actor, ulong Identity, string Text, bool Visible, Rect2 Rect, string Placement, double At)> SpatialNumbers()
+    {
+        foreach (var number in _numbers)
+            if (number.Active) yield return (number.EventId, number.Actor, number.Identity,
+                number.Text, number.Visible, number.Rect, number.Placement, number.At);
+    }
     private IReadOnlyList<ExpeditionActor> _party = null!, _enemies = null!;
     private Font _body = null!, _strong = null!;
     private readonly Texture2D[] _roles = new Texture2D[3];
@@ -109,7 +125,8 @@ public partial class ExpeditionVitals : Control
         _toLocal = GetGlobalTransformWithCanvas().AffineInverse() * _stage.GetGlobalTransformWithCanvas();
         _occupiedCount = 0; _hovered = -1; _boss = -1; _bossRect = default;
         for (int i = 0; i < ActorLimit; i++) SampleActor(i);
-        ConsumeEvents();
+        if (_spatial == null) ConsumeEvents();
+        else ConsumeSpatialEvents(_spatial);
         PlaceBoss();
         // Every health/role row gets a chance before a long optional name can occupy its space.
         int selected = Math.Clamp(SelectedMemberIndex, 0, 2);
@@ -167,16 +184,20 @@ public partial class ExpeditionVitals : Control
         plate.NameRect = default; plate.ShownName = ""; plate.ShowStats = false;
         plate.Enemy = index >= 3;
         int enemy = index - 3;
-        if (index < 3 ? index >= _party.Count : enemy >= Math.Min(_enemies.Count, _simulation.Enemies.Count)) return;
+        if (index < 3 ? index >= _party.Count : enemy >= Math.Min(_enemies.Count, _spatial?.View.SpatialEnemies.Count ?? _simulation.Enemies.Count)) return;
         var actor = index < 3 ? _party[index] : _enemies[enemy];
         if (!GodotObject.IsInstanceValid(actor)) return;
         // Stage owns logical session/attempt/encounter/slot identity. Its actor survives
         // DTO clones and is retired on a real reset or composition change.
         plate.Identity = actor.GetInstanceId();
-        string name = index < 3 ? _simulation.Party[index].Name : _simulation.Enemies[enemy].Name;
-        float hp = index < 3 ? _simulation.Party[index].Health : _simulation.Enemies[enemy].Health;
-        float max = index < 3 ? _simulation.Party[index].MaxHealth : _simulation.Enemies[enemy].MaxHealth;
-        bool shielded = index == 0 && _simulation.ShieldRemaining > 0 && hp > 0;
+        var view = _spatial?.View;
+        var member = view != null && index < 3 ? view.Members[index] : null;
+        var hostile = view != null && index >= 3 ? view.SpatialEnemies[enemy] : null;
+        string name = member?.Name ?? hostile?.Name ?? (index < 3 ? _simulation.Party[index].Name : _simulation.Enemies[enemy].Name);
+        float hp = member?.Health ?? hostile?.Health ?? (index < 3 ? _simulation.Party[index].Health : _simulation.Enemies[enemy].Health);
+        float max = member?.Stats.MaxHealth ?? hostile?.MaxHealth ?? (index < 3 ? _simulation.Party[index].MaxHealth : _simulation.Enemies[enemy].MaxHealth);
+        bool shielded = index == 0 && (view?.ShieldRemaining ?? _simulation.ShieldRemaining) > 0 && hp > 0;
+        var phase = view?.Phase ?? _simulation.Phase;
         if (previousIdentity != plate.Identity || plate.Name != name)
         {
             plate.Name = name;
@@ -197,10 +218,10 @@ public partial class ExpeditionVitals : Control
             plate.StatsMeasure = Measure(plate.Stats, _body, _dataSize);
         }
         plate.Boss = actor.Kind == "foreman";
-        if (plate.Boss && hp > 0 && _simulation.Phase == ExpeditionPhase.Combat) _boss = index;
+        if (plate.Boss && hp > 0 && phase == ExpeditionPhase.Combat) _boss = index;
         // Hide enemies while marching toward them; the real actors remain untouched.
-        if (plate.Enemy && _simulation.Phase == ExpeditionPhase.March) return;
-        var point = actor.GlobalPosition + Vector3.Up * (actor.Height + .20f);
+        if (plate.Enemy && phase == ExpeditionPhase.March) return;
+        var point = (_spatial != null ? actor.HeadPoint : actor.GlobalPosition + Vector3.Up * actor.Height) + Vector3.Up * .20f;
         if (_camera.IsPositionBehind(point)) return;
         plate.Anchor = Project(point);
         plate.Foot = Project(actor.GlobalPosition);
@@ -243,27 +264,47 @@ public partial class ExpeditionVitals : Control
         }
     }
 
-    private void AddNumber(ExpeditionEvent e)
+    private void ConsumeSpatialEvents(PresentationBatch batch)
     {
-        bool heal = e.Kind == "heal";
+        foreach (var number in _numbers)
+        {
+            number.Visible = false;
+            if (number.Active && (PresentationElapsed - number.At >= NumberLife ||
+                number.Identity != _actors[number.Actor].Identity)) number.Active = false;
+        }
+        foreach (var e in batch.Feedback)
+        {
+            bool heal = e.Kind == "heal" || e.Spatial?.Action?.Profile == ExpeditionActionProfile.Infusion;
+            if (e.Kind is not ("ActionResolved" or "heal") || e.Target < 0 || e.Target >= ActorLimit ||
+                _actors[e.Target].Identity == 0 || e.Target >= 3 && batch.View.Phase == ExpeditionPhase.March) continue;
+            float amount = e.Spatial?.EffectiveAmount ?? e.Amount;
+            if (amount > 0 && float.IsFinite(amount))
+                AddImpactNumber(e.Target, e.Id, CombatPresentationCoordinator.EventUs(e) / 1e6, amount, heal);
+        }
+    }
+
+    private void AddNumber(ExpeditionEvent e) => AddImpactNumber(e.Target, e.Id, e.At, e.Amount, e.Kind == "heal");
+
+    private void AddImpactNumber(int target, int eventId, double at, float amount, bool heal)
+    {
         int count = 0;
         CombatNumber? free = null, oldest = null, sameActor = null, sameKind = null;
         foreach (var number in _numbers)
         {
             if (!number.Active) { free ??= number; continue; }
             if (oldest == null || number.At < oldest.At) oldest = number;
-            if (number.Actor != e.Target) continue;
+            if (number.Actor != target) continue;
             count++;
             if (sameActor == null || number.At < sameActor.At) sameActor = number;
             if (number.Heal == heal && (sameKind == null || number.At < sameKind.At)) sameKind = number;
         }
         // Keep damage and healing separate; saturation replaces a same-kind item first.
         var slot = count >= 2 ? sameKind ?? sameActor! : free ?? oldest!;
-        slot.Active = true; slot.Actor = e.Target; slot.Identity = _actors[e.Target].Identity;
-        slot.Heal = heal; slot.At = e.At; slot.EventId = e.Id;
+        slot.Active = true; slot.Actor = target; slot.Identity = _actors[target].Identity;
+        slot.Heal = heal; slot.At = at; slot.EventId = eventId;
         slot.Candidate = -1; slot.CoveragePass = 0; slot.Placement = "pending";
         slot.Rect = slot.Travel = slot.Reservation = default; slot.Rise = 0;
-        slot.Text = (heal ? "+" : "−") + Math.Ceiling(e.Amount).ToString("0", CultureInfo.InvariantCulture);
+        slot.Text = (heal ? "+" : "−") + Math.Ceiling(amount).ToString("0", CultureInfo.InvariantCulture);
         slot.Measure = Measure(slot.Text, _strong, _numberSize);
     }
 
@@ -419,7 +460,7 @@ public partial class ExpeditionVitals : Control
         bool ambiguous = false;
         int previous = number.Candidate;
         if (previous >= 0 && Accept(previous, true)) return true;
-        for (int candidate = 0; candidate < 20; candidate++)
+        for (int candidate = 0; candidate < (_spatial == null ? LegacyNumberCandidates : SpatialNumberCandidates); candidate++)
             if (Accept(candidate, false)) return true;
         number.Candidate = -1;
         number.Placement = ambiguous ? "ambiguous-target" : "no-safe-space";
@@ -432,8 +473,9 @@ public partial class ExpeditionVitals : Control
             // Validate and reserve exactly the same padded channel. Do not Grow it again.
             _occupied[_occupiedCount++] = reservation;
             number.Travel = travel; number.Reservation = reservation; number.Rise = rise;
-            number.Candidate = candidate; number.Visible = true; number.Placement = "placed";
-            float age = Math.Clamp((float)((_simulation.Elapsed - number.At) / NumberLife), 0, 1);
+            number.Candidate = candidate; number.Visible = true;
+            number.Placement = candidate >= LegacyNumberCandidates ? "stationary-side" : "placed";
+            float age = Math.Clamp((float)((PresentationElapsed - number.At) / NumberLife), 0, 1);
             number.Rect = new Rect2(travel.Position + Vector2.Down * (rise * (1 - age)),
                 new Vector2(travel.Size.X, travel.Size.Y - rise));
             return true;
@@ -446,7 +488,18 @@ public partial class ExpeditionVitals : Control
         var actor = _actors[number.Actor];
         var size = new Vector2(number.Measure.X + U(23), Line(_strong, _numberSize) + U(4));
         rise = candidate < 14 ? U(14) : 0;
-        if (candidate < 8)
+        if (candidate >= LegacyNumberCandidates)
+        {
+            // Three stationary rows beside the head, nearest valid channel first.
+            int side = candidate - LegacyNumberCandidates;
+            bool right = (side & 1) == 0;
+            float gap = U((side & 2) == 0 ? 6 : 20);
+            float x = right ? actor.Head.End.X + gap : actor.Head.Position.X - size.X - gap;
+            float row = (side / 4) switch { 1 => -22, 2 => 22, _ => 0 };
+            float y = actor.Anchor.Y - size.Y * .65f + U(row);
+            travel = new Rect2(x, y, size.X, size.Y);
+        }
+        else if (candidate < 8)
         {
             int side = ((candidate % 2 == 0) == number.Heal) ? 1 : -1;
             float x = side > 0 ? actor.Head.End.X + U(6) : actor.Head.Position.X - size.X - U(6);
@@ -474,10 +527,22 @@ public partial class ExpeditionVitals : Control
         reservation = travel.Grow(U(3));
         ambiguous = false;
         if (!Fits(reservation)) return false;
-        if (candidate >= 8 && !OwnsHorizontalBand(number.Actor, travel)) { ambiguous = true; return false; }
+        if ((candidate is >= 8 and < LegacyNumberCandidates && !OwnsHorizontalBand(number.Actor, travel)) ||
+            (candidate >= LegacyNumberCandidates && !OwnsSideChannel(number.Actor, travel))) { ambiguous = true; return false; }
         // No interpolation through protected regions when the actor/camera moves. If the
         // swept envelope is blocked, search again and snap to a currently safe candidate.
         return !keep || !number.Reservation.HasArea() || Fits(number.Reservation.Merge(reservation));
+    }
+
+    private bool OwnsSideChannel(int target, Rect2 rect)
+    {
+        var anchor = _actors[target].Anchor;
+        var nearEdge = new Vector2(rect.Position.X > anchor.X ? rect.Position.X : rect.End.X, rect.GetCenter().Y);
+        float distance = anchor.DistanceSquaredTo(nearEdge);
+        for (int i = 0; i < ActorLimit; i++)
+            if (i != target && _actors[i].Projected && _actors[i].Anchor.DistanceSquaredTo(nearEdge) <= distance)
+                return false;
+        return true;
     }
 
     private bool OwnsHorizontalBand(int target, Rect2 rect)
@@ -564,7 +629,7 @@ public partial class ExpeditionVitals : Control
     private void DrawNumber(CombatNumber number)
     {
         var rect = number.Rect;
-        float progress = (float)((_simulation.Elapsed - number.At) / NumberLife);
+        float progress = (float)((PresentationElapsed - number.At) / NumberLife);
         float alpha = 1 - Math.Clamp((progress - .75f) / .25f, 0, 1);
         var color = number.Heal ? BrassUi.Ether.Lightened(.25f) : BrassUi.Linen;
         color.A = alpha;

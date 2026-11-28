@@ -61,6 +61,8 @@ public sealed class ExpeditionReadModel
     public long Scrap { get; }
     public long Components { get; }
     public long RewardSequence { get; }
+    public int LastEventSequence { get; }
+    public IReadOnlyList<ExpeditionEnemyState> SpatialEnemies { get; }
     public IReadOnlyList<ExpeditionMemberView> Members { get; }
     public IReadOnlyList<ExpeditionDrop> Inventory { get; }
     public IReadOnlyList<ExpeditionDrop> PendingDrops { get; }
@@ -68,6 +70,9 @@ public sealed class ExpeditionReadModel
     {
         RulesetId = sim.RulesetId;
         Spatial = sim.ReadSpatial();
+        LastEventSequence = sim.LastEventSequence;
+        SpatialEnemies = Spatial == null ? Array.Empty<ExpeditionEnemyState>() :
+            Array.AsReadOnly(sim.Enemies.Select(e => new ExpeditionEnemyState(e)).ToArray());
         SessionId=sim.SessionId; AttemptId=sim.AttemptId; StateRevision=sim.StateRevision; InventoryRevision=sim.InventoryRevision;
         Phase=sim.Phase; Management=sim.Management; Paused=sim.Paused; StageIndex=sim.StageIndex; Victories=sim.Victories;
         Elapsed=sim.Elapsed; Distance=sim.Distance; EncounterAt=sim.EncounterAt; PhaseRemaining=sim.PhaseRemaining;
@@ -136,7 +141,23 @@ public sealed class ExpeditionEnemyState
 
 public sealed partial class ExpeditionSimulation
 {
+    internal int LastEventSequence => _nextEventId;
+
     public ExpeditionSnapshot CaptureCheckpoint() => new ExpeditionSnapshot(this);
+    public bool RestoreSpatialCheckpoint(ExpeditionSnapshot snapshot)
+    {
+        if (snapshot == null) throw new ArgumentNullException(nameof(snapshot));
+        EnterMutation();
+        try
+        {
+            if (_spatial == null || snapshot.RulesetId != RulesetId || snapshot.View.SessionId != SessionId)
+                return false;
+            var candidate = RestoreValidated(snapshot);
+            candidate.StateRevision = checked(Math.Max(StateRevision, candidate.StateRevision) + 1);
+            return Publish(candidate);
+        }
+        finally { ExitMutation(); }
+    }
     public static ExpeditionSimulation RestoreValidated(ExpeditionSnapshot snapshot,IExpeditionCheckpointSink? checkpointSink=null)
     {
         if (snapshot==null) throw new ArgumentNullException(nameof(snapshot));

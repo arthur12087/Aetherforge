@@ -91,14 +91,17 @@ public sealed class ExpeditionSpatialActor
     public int Heading { get; }
     public ExpeditionSpatialAction? Action { get; }
     public bool ActionSettled { get; }
+    public bool ActionCancelled { get; }
+    public bool Moving { get; }
     public long NextBasicUs { get; }
     public int AcceptedHostileAttacks { get; }
 
     internal ExpeditionSpatialActor(int slot, long encounter, TrialRational position, int heading,
-        ExpeditionSpatialAction? action, bool settled, long ready, int swings)
+        ExpeditionSpatialAction? action, bool settled, long ready, int swings, bool cancelled = false, bool moving = false)
     {
         Slot = slot; EncounterId = encounter; Position = position; Heading = heading; Action = action;
         ActionSettled = settled; NextBasicUs = ready; AcceptedHostileAttacks = swings;
+        ActionCancelled = action != null && cancelled; Moving = moving;
     }
 }
 

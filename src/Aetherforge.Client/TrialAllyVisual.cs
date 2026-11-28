@@ -1,4 +1,5 @@
 using Aetherforge.Domain.NavigationTrial;
+using Aetherforge.Domain;
 using Godot;
 using System;
 using System.Linq;
@@ -158,18 +159,55 @@ internal sealed class TrialAllyVisual
             }
         }
 
-        bool changed = previous.Clip != clip || previous.Cue != cue;
-        if (clip == "idle") phase = ((changed ? 0 : previous.Sample) + delta) % Length(clip);
-        if (clip == "march") phase = ((changed ? 0 : previous.Sample) + travelled / MarchStrideMetres * Length(clip)) % Length(clip);
         float turn = Mathf.AngleDifference(previous.Yaw, heading);
         float yaw = encounter != null ? heading :
             previous.Yaw + Mathf.Clamp(turn, -(float)(Math.Tau * 2 * delta), (float)(Math.Tau * 2 * delta));
+        bool changed = previous.Clip != clip || previous.Cue != cue;
+        if (clip == "idle") phase = ((changed ? 0 : previous.Sample) + delta) % Length(clip);
+        if (clip == "march") phase = ((changed ? 0 : previous.Sample) + travelled / MarchStrideMetres * Length(clip)) % Length(clip);
         // A death starts directly at the reviewed fall. Blending from an
         // unrelated action could pull the corrected falling mesh into the floor.
         var from = changed ? clip == "death" ? null : CaptureBones() : previous.BlendFrom;
         double blendAge = changed ? cue < 0 ? 0 : Math.Min(delta, phase) : previous.BlendAge + delta;
         if (blendAge >= BlendSeconds) from = null;
         Apply(pivot, new State(clip, cue, phase, blendAge, from, position, yaw, Lod));
+    }
+
+    internal void PresentSpatial(Node3D pivot, Vector3 position, float yaw, long now,
+        ExpeditionSpatialActor actor, bool alive, long shieldAt, double hurtAt, double deathAt)
+    {
+        string clip = actor.Moving ? "march" : "idle";
+        long cue = -1;
+        double phase = 0;
+        if (!alive)
+        {
+            clip = "death";
+            cue = deathAt < 0 ? now - 700_000 : (long)Math.Round(deathAt * 1e6);
+            phase = (now - cue) / 1e6;
+        }
+        else if (actor.Action is { } action && !actor.ActionCancelled)
+        {
+            (clip, double marker) = action.Profile switch
+            {
+                ExpeditionActionProfile.Guard => ("attack_melee", .38),
+                ExpeditionActionProfile.Gunner => ("attack_ranged", .20),
+                ExpeditionActionProfile.Alchemist when _player.HasAnimation("attack_ranged") => ("attack_ranged", .20),
+                _ => ("cast_heal", .40)
+            };
+            cue = action.StartedAtUs;
+            phase = now < action.ImpactAtUs ? marker * (now - cue) / (action.ImpactAtUs - cue) :
+                marker + (Length(clip) - marker) * (now - action.ImpactAtUs) / (action.RecoveryEndUs - action.ImpactAtUs);
+        }
+        else if (shieldAt >= 0 && now - shieldAt < 800_000)
+        {
+            clip = "shield_brace"; cue = shieldAt; phase = (now - cue) / 1e6;
+        }
+        else if (now / 1e6 - hurtAt < .466667)
+        {
+            clip = "hurt"; cue = (long)Math.Round(hurtAt * 1e6); phase = (now - cue) / 1e6;
+        }
+        if (cue < 0) phase = now / 1e6 % Length(clip);
+        Apply(pivot, new State(clip, cue, phase, BlendSeconds, null, position, yaw, Lod));
     }
 
     private double Length(string clip) => _player.GetAnimation(clip).Length;
