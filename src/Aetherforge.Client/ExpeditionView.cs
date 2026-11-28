@@ -571,7 +571,7 @@ public partial class ExpeditionView : Control
         window.Size = new Vector2I(Math.Min(Overview ? 1160 : 1000, usable.Size.X-16), Math.Min(Overview ? 880 : _docked ? 320 : 430, usable.Size.Y-32));
         if (_spatialStageSize is { } fixedSize)
             window.Size = new Vector2I(Math.Max(window.Size.X, fixedSize.X + (Overview ? 46 : 26)),
-                Math.Max(window.Size.Y, fixedSize.Y + 126));
+                Math.Max(window.Size.Y, fixedSize.Y + S(150)));
         window.Position = Overview || !_docked
             ? usable.Position + (usable.Size-window.Size)/2
             : new Vector2I(usable.Position.X+(usable.Size.X-window.Size.X)/2, usable.End.Y-window.Size.Y-6);
