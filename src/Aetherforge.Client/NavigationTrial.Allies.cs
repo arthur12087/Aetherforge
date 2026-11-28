@@ -13,6 +13,7 @@ public partial class NavigationTrial
     private readonly List<object> _allyEvidence = new();
     private TrialEncounter? _encounter;
     private Node3D? _sentry;
+    private MeshInstance3D? _sentryHead;
     private readonly TrialImpactPresentation _impacts = new();
     private readonly List<(MeshInstance3D Beam, Label3D Number)> _impactVisuals = new();
     private readonly List<object> _impactTrace = new();
@@ -54,7 +55,7 @@ public partial class NavigationTrial
         }
         long untilShield = 2600000 - _encounter.TimeUs;
         IReadOnlyList<TrialImpact> beforeShield = Array.Empty<TrialImpact>();
-        if (_allyCheck && !_lethalSentry && untilShield > 0 && elapsed >= untilShield)
+        if (_allyCheck && _impactRegression && !_lethalSentry && untilShield > 0 && elapsed >= untilShield)
         {
             beforeShield = _encounter.Advance(untilShield);
             _encounter.TryShield();
@@ -71,7 +72,8 @@ public partial class NavigationTrial
         _sentry = new Node3D { Visible = false };
         world.AddChild(_sentry);
         Box(_sentry, new Vector3(0,.35f,0), new Vector3(.7f,.7f,.7f), new Color(.37f,.19f,.14f));
-        Box(_sentry, new Vector3(0,.94f,0), new Vector3(.58f,.48f,.58f), new Color(.69f,.29f,.17f));
+        _sentryHead = new MeshInstance3D { Position = new Vector3(0,.94f,0), Mesh = new BoxMesh { Size = new Vector3(.58f,.48f,.58f) }, MaterialOverride = Material(new Color(.69f,.29f,.17f)) };
+        _sentry.AddChild(_sentryHead);
         _impactRoot = new Node3D();
         world.AddChild(_impactRoot);
     }
@@ -116,8 +118,11 @@ public partial class NavigationTrial
         _impactRoot!.Visible = _encounter != null;
         if (_encounter is not { } encounter) return;
         _sentry.Position = WorldPoint(encounter.Post(TrialEncounter.Sentry));
-        _sentry.Scale = encounter.Action(TrialEncounter.Sentry) is { } action && encounter.TimeUs < action.ImpactUs
-            ? new Vector3(1,1.12f,1) : Vector3.One;
+        bool sentryWindup = encounter.Action(TrialEncounter.Sentry) is { } action && encounter.TimeUs < action.ImpactUs;
+        bool heavyWindup = sentryWindup && encounter.Action(TrialEncounter.Sentry)!.Value.Kind == TrialActionKind.SentryHeavy;
+        _sentry.Scale = heavyWindup ? new Vector3(1.12f, 1.26f, 1.12f) : sentryWindup ? new Vector3(1, 1.12f, 1) : Vector3.One;
+        if (_sentryHead?.MaterialOverride is StandardMaterial3D headMat)
+            headMat.AlbedoColor = heavyWindup ? new Color(.95f, .42f, .14f) : new Color(.69f, .29f, .17f);
         Span<int> lane = stackalloc int[4];
         lane.Clear();
         for (int i = 0; i < _impacts.Active.Count; i++)
@@ -218,7 +223,13 @@ public partial class NavigationTrial
 
     private object? EncounterEvidence() => _encounter is not { } combat ? null : new
     {
-        combat.TimeUs, combat.ShieldActive, combat.ShieldAtUs, combat.Won, combat.Lost, combat.Hold,
+        combat.TimeUs, combat.ShieldActive, combat.ShieldAtUs, combat.ShieldExpiresUs, combat.ShieldReadyUs,
+        shieldOrigin = combat.ShieldOrigin.ToString(), combat.ShieldActivationSequence, combat.LastAutoShieldKey,
+        combat.HeavyDueUs, combat.EarliestHeavyImpactUs, combat.ShieldReservedForHeavy, combat.ShieldAtRisk,
+        combat.ShieldAvailabilityReason,
+        announcedHeavy = combat.AnnouncedHeavy is { } heavy
+            ? new { heavy.Id, heavy.Target, heavy.StartUs, heavy.ImpactUs, heavy.EndUs } : null,
+        combat.Won, combat.Lost, combat.Hold,
         combat.PeakPostExpansions, combat.TotalPostExpansions, combat.PostTrace,
         impactRegression = _impactRegression,
         combat.NextSupportBasicUs, combat.NextInfusionUs, combat.HealingPatient, combat.HealingSearchUntilUs,
@@ -234,12 +245,36 @@ public partial class NavigationTrial
         cancellations = combat.Results.Where(i => i.Cancelled).Select(ImpactEvidence).ToArray()
     };
 
+    private static string FormatShieldHud(TrialEncounter combat)
+    {
+        string heavy = combat.AnnouncedHeavy is { } announced
+            ? $" · Pesado→{TrialAllyVisual.Roles[announced.Target]} {announced.ImpactUs / 1e6:0.00}s" : "";
+        string origin = combat.ShieldOrigin switch
+        {
+            TrialShieldOrigin.Manual => "manual",
+            TrialShieldOrigin.AutoHeavy => "auto",
+            TrialShieldOrigin.AutoEmergency => "emergência",
+            _ => ""
+        };
+        string risk = combat.ShieldAtRisk ? $" · RISCO pesado {combat.EarliestHeavyImpactUs / 1e6:0.00}s descoberto" : "";
+        if (combat.ShieldActive)
+            return $"{heavy} · Escudo ativo ({origin}, até {combat.ShieldExpiresUs / 1e6:0.00}s){risk}";
+        if (combat.ShieldAtUs >= 0 && combat.TimeUs < combat.ShieldReadyUs)
+            return $"{heavy} · Escudo recarga {combat.ShieldReadyUs / 1e6:0.00}s{risk}";
+        if (combat.ShieldReservedForHeavy)
+            return $"{heavy} · Escudo reservado ({combat.EarliestHeavyImpactUs / 1e6:0.00}s)";
+        if (combat.Hp(0) == 0)
+            return $"{heavy} · Escudo inativo";
+        return $"{heavy} · Escudo pronto";
+    }
+
     private void UpdateAllyOverlay()
     {
         if (_encounter is not { } combat) return;
         string status = combat.Hold.Length > 0 ? combat.Hold
             : combat.Won ? "Vitória" : combat.Lost ? "Derrota" : $"Sentinela {_impacts.Hp(3)} HP";
-        _status.Text = $"Pátio de prova · {status} · {combat.TimeUs/1e6:0.00}s · F escudo · Espaço pausa · C/R checkpoint\n" +
+        string shieldHud = _impactRegression ? "" : FormatShieldHud(combat);
+        _status.Text = $"Pátio de prova · {status} · {combat.TimeUs/1e6:0.00}s{shieldHud} · F escudo · Espaço pausa · C/R checkpoint\n" +
             string.Join("   ", _allies.Select((ally, id) =>
             {
                 var value = ally!;
@@ -401,7 +436,8 @@ public partial class NavigationTrial
         int cues = 0;
         presentation.Consume(oldBatch, fresh.TimeUs, (_, _) => cues++);
         presentation.Consume(freshBatch, fresh.TimeUs, (_, _) => cues++);
-        if (cues != 1 || presentation.Cursor != 1 || presentation.Hp(TrialEncounter.Sentry) != 218)
+        if (cues != 1 || presentation.Cursor != 1 || presentation.Hp(TrialEncounter.Sentry) != fresh.Hp(TrialEncounter.Sentry) ||
+            fresh.Hp(TrialEncounter.Sentry) != fresh.MaxHp(TrialEncounter.Sentry) - 22)
             throw new InvalidOperationException("A fresh generation did not consume its own sequence 1.");
 
         var slow = new TrialEncounter(_model, generation: fresh.Generation);
@@ -409,7 +445,7 @@ public partial class NavigationTrial
         var expired = slow.Advance(900001);
         presentation.Consume(expired, slow.TimeUs, null);
         if (presentation.Cursor != 1 || presentation.Summarized != 1 || presentation.Active.Count != 0 ||
-            presentation.Hp(TrialEncounter.Sentry) != 218)
+            presentation.Hp(TrialEncounter.Sentry) != slow.Hp(TrialEncounter.Sentry))
             throw new InvalidOperationException("An expired cue discarded HP or appeared late.");
     }
 
@@ -479,13 +515,29 @@ public partial class NavigationTrial
             if (whole.Fingerprint != split.Fingerprint)
                 throw new InvalidOperationException("Partition and restore changed encounter results.");
             RestoreState(snapshot);
+            string? reserveHud = null, riskHud = null;
+            if (!_impactRegression && !_lethalSentry)
+            {
+                UpdateAllyOverlay();
+                reserveHud = _status.Text;
+                if (!reserveHud.Contains("Escudo reservado"))
+                    throw new InvalidOperationException("Trial HUD did not expose heavy shield reservation.");
+                if (!_encounter!.ExecuteShield("hud-probe-manual").Accepted)
+                    throw new InvalidOperationException("Manual shield should override heavy reservation.");
+                UpdateAllyOverlay();
+                riskHud = _status.Text;
+                if (!riskHud.Contains("RISCO pesado") || !riskHud.Contains("descoberto"))
+                    throw new InvalidOperationException("Trial HUD did not expose uncovered heavy risk after manual shield.");
+                RestoreState(snapshot);
+                UpdateAllyOverlay();
+            }
             Present(0);
             if (!Frozen())
                 throw new InvalidOperationException("Restore didn't recover the sampled skeleton and anchors.");
             RequireFraming();
             await Capture("ally-windup-restored");
             _allyEvidence.Add(new { pauseRestoreReplay = true, lodSwitch = true, action.ImpactUs,
-                partitionImpacts = split.Impacts.Count, viewport = _viewport.Size.ToString() });
+                partitionImpacts = split.Impacts.Count, viewport = _viewport.Size.ToString(), reserveHud, riskHud });
             _encounterVerified = true;
         }
         catch (Exception error) { Fail(error); }
@@ -520,12 +572,17 @@ public partial class NavigationTrial
             throw new InvalidOperationException("Missing authoritative encounter or checkpoint coverage.");
         if (_lethalSentry)
         {
-            if (encounter.Hp(0) != 0 || _allies[0]!.Pose.Clip != "death" || !_captures.Contains("ally-death-settled") ||
-                encounter.Impacts.Any(i => i.Kind == TrialActionKind.Infusion && i.Target == 0))
+            long? guardDeath = encounter.Impacts.Where(i => i.Target == 0 && i.After == 0).Select(i => (long?)i.AtUs).FirstOrDefault();
+            if (!guardDeath.HasValue || encounter.Hp(0) != 0 || _allies[0]!.Pose.Clip != "death" ||
+                !_captures.Contains("ally-death-settled") ||
+                encounter.Impacts.Any(i => i.AtUs >= guardDeath.Value && (i.Source == 0 || i.Kind == TrialActionKind.Infusion && i.Target == 0)))
                 throw new InvalidOperationException("Downed guard did not stay down.");
         }
         else if (!_captures.Contains("ally-shield-brace") || !encounter.Impacts.Any(i => i.After > i.Before) ||
-            !encounter.Impacts.Any(i => i.Kind == TrialActionKind.SentryStrike && i.Before - i.After == 14))
+            !(_impactRegression
+                ? encounter.Impacts.Any(i => i.Kind == TrialActionKind.SentryStrike && i.Before - i.After == 14)
+                : encounter.Impacts.Any(i => i.Kind == TrialActionKind.SentryHeavy && i.Prevented == 47 && i.Before - i.After == 25) &&
+                  encounter.ShieldOrigin == TrialShieldOrigin.AutoHeavy))
             throw new InvalidOperationException("Missing brace, shield mitigation or infusion.");
         if (!_impactRegression && !encounter.Impacts.Any(i => i.Kind == TrialActionKind.AlchemistBasic && i.Delta == -2))
             throw new InvalidOperationException("Missing authoritative alchemist basic attack.");

@@ -90,7 +90,7 @@ internal static class TrialImpactChecks
         cues.Clear();
         var missed = miss.Advance(1);
         presentation.Consume(missed, miss.TimeUs, (_, cue) => cues.Add(cue));
-        check(presentation.Cursor == miss.ResultCount && presentation.Hp(3) == 240 &&
+        check(presentation.Cursor == miss.ResultCount && presentation.Hp(3) == miss.MaxHp(3) &&
               presentation.Active.Single().Outcome == "OutOfRange" && cues.SequenceEqual(new[] { "Diagnostic" }),
             "A spatial miss keeps HP and publishes its diagnostic rather than a contact cue");
 

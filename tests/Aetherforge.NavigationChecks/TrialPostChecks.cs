@@ -22,8 +22,6 @@ internal static class TrialPostChecks
             replay.Advance(17171);
             replay.Advance(32829);
             check(encounter.Fingerprint == replay.Fingerprint, $"N03 partition replay {march.Branch}/{encounter.TimeUs}");
-            if (tick == 52)
-                check(encounter.TryShield() && replay.TryShield() && !encounter.TryShield(), "Shield readiness and replay");
             for (int id = 0; id < 3; id++)
             {
                 moved[id] |= !encounter.Position(id).Equals(arrivals[id]);
@@ -52,14 +50,16 @@ internal static class TrialPostChecks
             .SequenceEqual(new[] { "0", "1", "2" }), "Reserve in role order");
         check(encounter.PostTrace.Any(e => e.Contains("Occupied=")), "Occupied candidates rejected");
         check(encounter.Impacts.Any(i => i.Kind == TrialActionKind.Infusion && i.After > i.Before) &&
-              encounter.Impacts.Any(i => i.Kind == TrialActionKind.SentryStrike && i.Before - i.After == 14),
-              "Infusion and shield still affect authoritative impacts");
+              encounter.Impacts.Any(i => i.Kind == TrialActionKind.SentryHeavy && i.Prevented == 47 && i.Before - i.After == 25) &&
+              encounter.ShieldOrigin == TrialShieldOrigin.AutoHeavy && encounter.ShieldActivationSequence == 1,
+              "Infusion, announced heavy and automatic shield affect authoritative impacts");
         check(checkpoints.Count == 2 && encounter.PeakPostExpansions <= 512, "Both checkpoints and shared budget exercised");
         var lethal = new TrialEncounter(march, true);
         lethal.Advance(21000000);
         long death = lethal.Impacts.First(i => i.Target == 0 && i.After == 0).AtUs;
         check(lethal.Won && lethal.Finished && lethal.Hp(0) == 0 &&
-              !lethal.Impacts.Any(i => i.Source == 0 && i.AtUs >= death || i.Kind == TrialActionKind.Infusion && i.Target == 0),
+              lethal.ShieldOrigin == TrialShieldOrigin.AutoEmergency &&
+              !lethal.Impacts.Any(i => i.AtUs >= death && (i.Source == 0 || i.Kind == TrialActionKind.Infusion && i.Target == 0)),
               "Death removes the guard and prevents resurrection");
         var firstShot = encounter.Impacts.First(i => i.Source == 1);
         var turn = new TrialEncounter(march);
@@ -73,6 +73,7 @@ internal static class TrialPostChecks
               "First shot begins at the confirmed alignment boundary");
         var noPathRecovery = CheckNoPathRecovery(march, check);
         var supportAgenda = TrialSupportChecks.Run(march, check);
+        var heavyAndShield = TrialShieldChecks.Run(march, check);
         object? directed = null;
         if (march.Branch == TrialBranch.North)
         {
@@ -100,6 +101,7 @@ internal static class TrialPostChecks
             contacts,
             noPathRecovery,
             supportAgenda,
+            heavyAndShield,
             directed,
             advanceMs = new { count = frames.Count, p95 = frames[(int)(.95 * frames.Count)], peak = frames.Last() }
         };

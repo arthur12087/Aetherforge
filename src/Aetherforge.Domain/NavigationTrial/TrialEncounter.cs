@@ -4,7 +4,7 @@ using System.Linq;
 
 namespace Aetherforge.Domain.NavigationTrial
 {
-    public enum TrialActionKind { Melee, Ranged, Infusion, SentryStrike, AlchemistBasic }
+    public enum TrialActionKind { Melee, Ranged, Infusion, SentryStrike, AlchemistBasic, SentryHeavy }
 
     public readonly struct TrialAction
     {
@@ -93,7 +93,8 @@ namespace Aetherforge.Domain.NavigationTrial
         private const int Alchemist = 2;
         private readonly bool _impactRegression;
         private readonly int _sentryPower;
-        private readonly int[] _maximum = { 100, 80, 80, 240 };
+        private readonly int _heavyPower;
+        private int[] _maximum;
         private enum ActionResult { Pending, Resolved, Cancelled }
         private int[] _hp;
         private TrialAction?[] _actions = new TrialAction?[4];
@@ -115,10 +116,10 @@ namespace Aetherforge.Domain.NavigationTrial
         public IReadOnlyList<TrialImpact> Results => _results.AsReadOnly();
         public int ResultCount => _results.Count;
         public int Hp(int id) => _hp[id];
+        public int MaxHp(int id) => _maximum[id];
         public TrialAction? Action(int id) => _actions[id];
         public bool ActionWasCancelled(int id) => _actions[id].HasValue && _settled[id] == ActionResult.Cancelled;
         public TrialImpact? LastReceived(int id) => _received[id];
-        public bool ShieldActive => ShieldAtUs >= 0 && TimeUs < ShieldAtUs + 4000000;
 
         public TrialEncounter(TrialSimulation navigation, bool lethalSentry = false, long generation = 1)
             : this(navigation, lethalSentry, generation, false) { }
@@ -133,10 +134,13 @@ namespace Aetherforge.Domain.NavigationTrial
             if (generation <= 0) throw new ArgumentOutOfRangeException(nameof(generation));
             Generation = generation;
             _impactRegression = impactRegression;
+            _heavyDueUs = impactRegression ? -1 : InitialHeavyDueUs;
             var guard = navigation.Actors[0].At().Rounded;
             _movement = TrialSimulation.PostMovement(navigation);
             _sentry = new TrialPoint(guard.X + 1450000, guard.Z);
             _sentryPower = lethalSentry ? 120 : 40;
+            _heavyPower = _sentryPower * 18 / 10;
+            _maximum = new[] { 100, 80, 80, impactRegression ? 240 : 420 };
             _hp = (int[])_maximum.Clone();
             for (int id = 0; id < Sentry; id++)
             {
@@ -144,13 +148,6 @@ namespace Aetherforge.Domain.NavigationTrial
                 _heading[id] = TrialYaw.Exact(TrialYaw.Bearing(new TrialRational(new TrialPoint(0, 0)), new TrialRational(direction)));
             }
             _heading[Sentry] = TrialYaw.Exact(180000);
-        }
-
-        public bool TryShield()
-        {
-            if (Paused || Hold.Length > 0 || _terminalUs >= 0 || _hp[0] == 0 || ShieldAtUs >= 0 && TimeUs < ShieldAtUs + 12000000) return false;
-            ShieldAtUs = TimeUs;
-            return true;
         }
 
         public IReadOnlyList<TrialImpact> Advance(long elapsedUs)
@@ -166,7 +163,7 @@ namespace Aetherforge.Domain.NavigationTrial
             if (elapsedUs < 0) throw new ArgumentOutOfRangeException(nameof(elapsedUs));
             if (Paused || Hold.Length > 0 || Finished || elapsedUs == 0) return;
             long horizon = checked(TimeUs + elapsedUs);
-            if (_nextDecision == TimeUs) ResolveBoundary();
+            if (_nextDecision == TimeUs || HasDueQueuedShield) ResolveBoundary();
             while (TimeUs < horizon && Hold.Length == 0 && !Finished)
             {
                 long boundary = _terminalUs >= 0 ? _terminalUs + 1000000 : _nextDecision;
@@ -189,6 +186,7 @@ namespace Aetherforge.Domain.NavigationTrial
                     if (_ready[Alchemist] > TimeUs) boundary = Math.Min(boundary, _ready[Alchemist]);
                     if (_healSearchUntil > TimeUs) boundary = Math.Min(boundary, _healSearchUntil);
                 }
+                boundary = NextShieldBoundaryUs(boundary);
                 long next = Math.Min(horizon, boundary);
                 long dt = next - TimeUs;
                 if (_terminalUs < 0) _movement.Advance(dt);
@@ -203,6 +201,8 @@ namespace Aetherforge.Domain.NavigationTrial
 
         private void ResolveBoundary()
         {
+            ProcessQueuedShields();
+            EvaluateAutoShield();
             for (int i = 0; i < _actions.Length; i++)
             {
                 if (!(_actions[i] is TrialAction action)) continue;
@@ -215,9 +215,16 @@ namespace Aetherforge.Domain.NavigationTrial
                 string? failure = SpatialFailure(Position(i), Position(action.Target), Range(i, action.Target));
                 if (failure == null)
                 {
-                    int power = action.Kind == TrialActionKind.AlchemistBasic ? Math.Max(1, action.Power - 4)
-                        : action.Target == 0 && action.Kind == TrialActionKind.SentryStrike && ShieldActive
-                            ? action.Power * 35 / 100 : action.Power;
+                    int power;
+                    if (action.Kind == TrialActionKind.Infusion || action.Kind == TrialActionKind.Melee || action.Kind == TrialActionKind.Ranged)
+                        power = action.Power;
+                    else if (action.Kind == TrialActionKind.AlchemistBasic)
+                        power = Math.Max(1, action.Power - _defense[action.Target]);
+                    else
+                    {
+                        int afterDefense = Math.Max(1, action.Power - _defense[action.Target]);
+                        power = action.Target == 0 && ShieldActive ? afterDefense * 35 / 100 : afterDefense;
+                    }
                     prevented = action.Power - power;
                     after = action.Kind == TrialActionKind.Infusion
                         ? Math.Min(_maximum[action.Target], before + power) : Math.Max(0, before - power);
@@ -262,9 +269,18 @@ namespace Aetherforge.Domain.NavigationTrial
                         if (target == Sentry) Start(i, target, TrialActionKind.AlchemistBasic, 200000, 440000, 2400000, 6);
                         else Start(i, target, TrialActionKind.Infusion, 360000, 600000, 4000000, 42);
                         break;
-                    case Sentry: Start(i, target, TrialActionKind.SentryStrike, 400000, 750000, 2400000, _sentryPower); break;
+                    case Sentry:
+                        if (!_impactRegression && _heavyDueUs >= 0 && TimeUs >= _heavyDueUs)
+                        {
+                            _heavyDueUs = checked(TimeUs + HeavyIntervalUs);
+                            Start(i, target, TrialActionKind.SentryHeavy, HeavyWindupUs, HeavyEndUs, _sentryCadenceUs, _heavyPower);
+                            Trace(i, $"HeavyAnnounced action={_actionSequence} target={target} impact={TimeUs + HeavyWindupUs} nextDue={_heavyDueUs}");
+                        }
+                        else Start(i, target, TrialActionKind.SentryStrike, 400000, 750000, _sentryCadenceUs, _sentryPower);
+                        break;
                 }
             }
+            if (_terminalUs < 0 && Hold.Length == 0) EvaluateAutoShield();
         }
 
         private TrialImpact RecordResult(int actor, TrialAction action, int before, int after,
@@ -370,7 +386,9 @@ namespace Aetherforge.Domain.NavigationTrial
         public TrialEncounter Checkpoint()
         {
             var copy = (TrialEncounter)MemberwiseClone();
+            copy._maximum = (int[])_maximum.Clone();
             copy._hp = (int[])_hp.Clone();
+            copy._defense = (int[])_defense.Clone();
             copy._ready = (long[])_ready.Clone();
             copy._actions = (TrialAction?[])_actions.Clone();
             copy._settled = (ActionResult[])_settled.Clone();
@@ -384,6 +402,9 @@ namespace Aetherforge.Domain.NavigationTrial
             copy._aim = (int[])_aim.Clone();
             copy._onPost = (bool[])_onPost.Clone();
             copy._postTrace = new List<string>(_postTrace);
+            copy._shieldReceipts = new Dictionary<string, TrialShieldCommandResult>(_shieldReceipts, StringComparer.Ordinal);
+            copy._queuedShields = new List<QueuedShieldCommand>(_queuedShields);
+            copy._queuedShieldResults = new List<TrialShieldCommandResult>(_queuedShieldResults);
             return copy;
         }
 
@@ -395,8 +416,8 @@ namespace Aetherforge.Domain.NavigationTrial
         }
 
         public string Fingerprint => $"{Generation}:{_actionSequence}:{TimeUs}:{ShieldAtUs}:{_terminalUs}:{_sentry}:{_nextDecision}:{_searchCursor}:{Hold}:{Paused}:{PostBudget}:" +
-            $"{_impactRegression}:{_basicReady}:{_healingPatient}:{_healSearchUntil}:{_unreachablePatients}:" +
-            string.Join(",", _hp) + "|" + string.Join(",", _ready) + "|" + string.Join(",", _heading) + "|" + string.Join(",", _turnGoal) +
+            $"{_impactRegression}:{_basicReady}:{_healingPatient}:{_healSearchUntil}:{_unreachablePatients}:{ShieldFingerprint}:" +
+            string.Join(",", _maximum) + "|" + string.Join(",", _hp) + "|" + string.Join(",", _ready) + "|" + string.Join(",", _heading) + "|" + string.Join(",", _turnGoal) +
             "|" + string.Join(",", _aim) + "|" + string.Join(",", _onPost) + "|" + string.Join("|", _intents.Select(p => p.ToString())) +
             "|" + string.Join(";", _actions.Select((a, i) => a is TrialAction t
                 ? $"{t.Id}:{t.Kind}:{t.Target}:{t.StartUs}:{t.ImpactUs}:{t.EndUs}:{t.Power}:{_settled[i]}" : "")) +

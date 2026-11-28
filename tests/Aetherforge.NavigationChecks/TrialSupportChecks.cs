@@ -61,7 +61,7 @@ internal static class TrialSupportChecks
         check(secondShot.StartUs == 3200000 && duringCooldown.NextInfusionUs == 5400000,
             "Basic begins on its second deadline despite a wounded ally while infusion recharges");
 
-        var lethal = Wounded(march, 60, 80, 80, lethal: true);
+        var lethal = Wounded(march, 42, 80, 80, lethal: true);
         ((long[])Field(lethal, "_ready").GetValue(lethal)!)[Support] = 1300000;
         Field(lethal, "_basicReady").SetValue(lethal, 2000000L);
         lethal.Advance(1399999);
