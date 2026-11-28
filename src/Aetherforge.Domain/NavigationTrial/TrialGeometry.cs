@@ -69,6 +69,14 @@ namespace Aetherforge.Domain.NavigationTrial
         }
 
         public bool Inside(TrialPoint p) => Floor.Any(r=>r.Contains(p));
+        internal bool Inside(TrialRational p) => Floor.Any(r =>
+            p.X >= r.X0 * p.D && p.X <= r.X1 * p.D && p.Z >= r.Z0 * p.D && p.Z <= r.Z1 * p.D);
+
+        // The machine's four sides already belong to the floor union boundary.
+        // Label coincident edges here so each physical feature is queried once.
+        internal bool IsMachineEdge(TrialPoint a, TrialPoint b) =>
+            (a.X == b.X && (a.X == 23000000 || a.X == 31000000) && a.Z >= 8000000 && b.Z <= 20000000) ||
+            (a.Z == b.Z && (a.Z == 8000000 || a.Z == 20000000) && a.X >= 23000000 && b.X <= 31000000);
         public bool Clear(TrialPoint p, long radius=450000)
         {
             if(!Inside(p)) return false;

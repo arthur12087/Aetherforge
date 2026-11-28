@@ -23,6 +23,7 @@ public partial class NavigationTrial : Node
     private Label _status=null!,_indicator=null!;
     private readonly List<double> _frames=new(),_navigation=new(),_cameraTimes=new();
     private readonly List<object> _samples=new();
+    private readonly List<object> _restoreTiming=new();
     private string _output="";
     private bool _automated,_compact,_captureBusy,_finished,_checking,_finishing,_checkpointVerified,_interpolated,_transitionsVerified;
     private float _minimumBodyMargin=float.MaxValue,_minimumQuadMargin=float.MaxValue;
@@ -127,7 +128,7 @@ public partial class NavigationTrial : Node
             if(!_captureBusy&&!_checking)
             {
                 if(_automated)_model.Advance(_interpolated?16667:50000);
-                else { _accumulator+=delta*1000000;long us=(long)_accumulator;_accumulator-=us;_model.Advance(us); }
+                else if(!_model.Paused) { _accumulator+=delta*1000000;long us=(long)_accumulator;_accumulator-=us;_model.Advance(us); }
             }
             _navigation.Add(watch.Elapsed.TotalMilliseconds);
             watch.Restart();Present(delta);_cameraTimes.Add(watch.Elapsed.TotalMilliseconds);
@@ -147,7 +148,7 @@ public partial class NavigationTrial : Node
                 string? label=null;
                 if(_model.Phase!=_lastPhase){_lastPhase=_model.Phase;label="phase-"+_lastPhase;}
                 if(_checkpoint==null&&(_model.Reservations.Count>=2||_model.Branch==TrialBranch.South&&_model.Phase==5))
-                {_checkpoint=_model.Checkpoint();_ = ExerciseCheckpoint();return;}
+                {_checkpoint=MeasureRestore("corridor");_ = ExerciseCheckpoint();return;}
                 if(label!=null&&_captures.Add(label))_ = Capture(label);
                 if(_model.Hold.Length>0)throw new InvalidOperationException(_model.Hold);
                 if(_model.Complete)_ = Finish();
@@ -182,6 +183,19 @@ public partial class NavigationTrial : Node
         catch(Exception ex){Fail(ex);}
         finally{_checking=false;}
     }
+    private TrialSimulation MeasureRestore(string label)
+    {
+        var timer=Stopwatch.StartNew();
+        var snapshot=_model.Checkpoint();
+        double cloneMs=timer.Elapsed.TotalMilliseconds;
+        timer.Restart();
+        _ = TrialSimulation.Restore(snapshot,_grid);
+        double restoreMs=timer.Elapsed.TotalMilliseconds;
+        double navigationMs=_navigation.Last(), presentationMs=_cameraTimes.Last();
+        _restoreTiming.Add(new{label,_model.TimeUs,_model.Phase,navigationMs,presentationMs,cloneMs,restoreMs,
+            combinedMs=navigationMs+presentationMs+cloneMs+restoreMs});
+        return snapshot;
+    }
     private async Task Capture(string label)
     {
         _captureBusy=true;
@@ -199,7 +213,9 @@ public partial class NavigationTrial : Node
                 macro=selection == null ? null : new { selection.NorthCost, selection.SouthCost, selection.Reason, selection.StartedUs,
                     selection.CommittedUs, pathCosts=selection.PathCosts() },
                 viewport=new[]{_viewport.Size.X,_viewport.Size.Y},extent=_rig.Extent,
-                _rig.ObjectiveOffscreen,_rig.OffscreenAllies,_rig.OffscreenBodies,reservations=_model.Reservations.ToArray(),actors=_model.Actors.Select(a=>new{a.Id,x=a.At().MetresX,z=a.At().MetresZ,a.Index,a.State}).ToArray()});
+                _rig.ObjectiveOffscreen,_rig.OffscreenAllies,_rig.OffscreenBodies,reservations=_model.Reservations.ToArray(),
+                pendingReservations=_model.PendingReservations.ToArray(),contacts=_model.Contacts.Count,releases=_model.ReservationReleases.Count,
+                actors=_model.Actors.Select(a=>new{a.Id,x=a.At().MetresX,z=a.At().MetresZ,a.Index,a.State}).ToArray()});
             _samples.Add(new{geometry=label,_rig.MinBodyEdgePixels,_rig.MinQuadEdgePixels,_rig.BodyVertexCount,_rig.QuadVertexCount,_rig.BindCount,
                 presented=_actors.Select(a=>new{x=a.Position.X,z=a.Position.Z,yaw=a.Rotation.Y}).ToArray()});
         }
@@ -215,9 +231,10 @@ public partial class NavigationTrial : Node
         var journeyFrames=_frames.ToList();var journeyNavigation=_navigation.ToList();var journeyCamera=_cameraTimes.ToList();
         if(_offscreenBodyFrames>0||_offscreenPlateFrames>0||_minimumBodyMargin<TrialGroupCamera.MarginPixels-.01f||_minimumQuadMargin<TrialGroupCamera.MarginPixels-.01f)
             throw new InvalidOperationException($"Group framing clipped bodies={_offscreenBodyFrames}, plates={_offscreenPlateFrames}");
-        _finishing=true;_checking=true;await Capture("complete");
+        _finishing=true;_checking=true;
+        var final=MeasureRestore("terminal");var rootSize=GetWindow().Size;
+        await Capture("complete");
         // Same bind/resize/input paths as the interactive scene, with paused presentation.
-        var final=_model.Checkpoint();var rootSize=GetWindow().Size;
         _model.Paused=true;string paused=_model.Fingerprint;
         GetWindow().Size=_compact?new Vector2I(1160,880):new Vector2I(1000,320);
         await ToSignal(GetTree(),SceneTree.SignalName.ProcessFrame);Present(0);
@@ -247,13 +264,14 @@ public partial class NavigationTrial : Node
         await ToSignal(GetTree(),SceneTree.SignalName.ProcessFrame);await Capture("fixture-leash-return");
         _finished=true;
         double P(List<double> x,double p)=>x.OrderBy(v=>v).ElementAt(Math.Min(x.Count-1,(int)(x.Count*p)));
-        object Stats(List<double> x)=>new{p50=P(x,.5),p95=P(x,.95),p99=P(x,.99),max=x.Max()};
-        if(_output.Length>0)File.WriteAllText(Path.Combine(_output,"render.json"),JsonSerializer.Serialize(new{passed=true,method=_interpolated?"author fixed 16667us with PresentationPosition; synthetic cadence, not natural 1x or human/DPI test":"author fixed 50ms model step per render frame; not natural 1x or human/DPI test",
+        object Stats(List<double> x)=>new{count=x.Count,p50=P(x,.5),p95=P(x,.95),p99=P(x,.99),max=x.Max()};
+        if(_output.Length>0)File.WriteAllText(Path.Combine(_output,"render.json"),JsonSerializer.Serialize(new{passed=true,method=_interpolated?"author fixed 16667us logical advance per render frame":"author fixed 50ms logical advance per render frame",
             display=DisplayServer.GetName(),renderer=RenderingServer.GetCurrentRenderingMethod().ToString(),engine=Engine.GetVersionInfo().ToString(),
             cpu=OS.GetProcessorName(),logicalProcessors=OS.GetProcessorCount(),gpu=RenderingServer.GetVideoAdapterName(),
             workingSet=Process.GetCurrentProcess().WorkingSet64,managedMemory=GC.GetTotalMemory(false),
             checkpointVerified=_checkpointVerified,transitionsVerified=_transitionsVerified,_offscreenPlateFrames,_offscreenBodyFrames,_minimumBodyMargin,_minimumQuadMargin,requiredMargin=TrialGroupCamera.MarginPixels,
             geometryMethod="rendered mesh vertices and camera-facing Label3D generated quads, including yaw; quad overflow is not glyph-pixel clipping or human legibility",viewport=new[]{_viewport.Size.X,_viewport.Size.Y},frames=Stats(journeyFrames),navigation=Stats(journeyNavigation),camera=Stats(journeyCamera),wallSeconds=_wall.Elapsed.TotalSeconds,
+            navigationAndPresentation=Stats(journeyNavigation.Zip(journeyCamera,(navigation,camera)=>navigation+camera).ToList()),restoreTiming=_restoreTiming,
             _model.Grid.Map.Hash,samples=_samples},new JsonSerializerOptions{WriteIndented=true}));
         GD.Print("NAVIGATION TRIAL RENDER PASS");GetTree().Quit();
     }

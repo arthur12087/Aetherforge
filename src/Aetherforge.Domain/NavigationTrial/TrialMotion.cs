@@ -10,6 +10,7 @@ namespace Aetherforge.Domain.NavigationTrial
         public readonly BigInteger X,Z,D;
         public TrialRational(BigInteger x,BigInteger z,BigInteger d) { X=x;Z=z;D=d; }
         public TrialRational(TrialPoint p) : this(p.X,p.Z,1) { }
+        public bool SamePosition(TrialRational other) => X * other.D == other.X * D && Z * other.D == other.Z * D;
         public TrialPoint Rounded => new TrialPoint((long)(X/D),(long)(Z/D));
         public double MetresX => (double)X/(double)D/1000000;
         public double MetresZ => (double)Z/(double)D/1000000;
@@ -19,7 +20,14 @@ namespace Aetherforge.Domain.NavigationTrial
             if(duration==0||t>=duration)return b;
             if(t<=0)return a;
             BigInteger d=a.D*b.D*duration;
-            return new TrialRational(a.X*b.D*(duration-t)+b.X*a.D*t,a.Z*b.D*(duration-t)+b.Z*a.D*t,d);
+            return Reduced(a.X*b.D*(duration-t)+b.X*a.D*t,a.Z*b.D*(duration-t)+b.Z*a.D*t,d);
+        }
+        internal static TrialRational Blend(TrialRational a, TrialRational b, BigInteger elapsed, BigInteger duration) =>
+            Reduced(a.X*b.D*(duration-elapsed)+b.X*a.D*elapsed, a.Z*b.D*(duration-elapsed)+b.Z*a.D*elapsed, a.D*b.D*duration);
+        private static TrialRational Reduced(BigInteger x, BigInteger z, BigInteger d)
+        {
+            var divisor = BigInteger.GreatestCommonDivisor(d, BigInteger.GreatestCommonDivisor(x, z));
+            return new TrialRational(x/divisor, z/divisor, d/divisor);
         }
         public static bool Swept(TrialRational a,TrialRational a1,TrialRational b,TrialRational b1,long radius=800000)
         {
@@ -44,17 +52,35 @@ namespace Aetherforge.Domain.NavigationTrial
         public string State="PathPending";
         public int Recovery;
         public bool Reversing,ReplanTail,LeashReturning;
+        internal bool ReverseFromWaypoint;
+        internal bool Removed;
         public TrialSearch? Search;
-        public bool Arrived => Route.Count>0 && Index>=Route.Count && !ReplanTail;
-        public long Duration => Route.Count>Index ? (TrialPoint.Length(Route[Index-1],Route[Index])*1000000+2799999)/2800000 : 0;
+        public bool Arrived => Removed || Route.Count>0 && Index>=Route.Count && !ReplanTail;
+        private TrialFraction TravelUs => new TrialFraction(TrialPoint.Length(Route[Index-1],Route[Index])*1000000, 2800000);
+        public long Duration => Route.Count>Index ? TravelUs.Ceiling() : 0;
         public TrialRational At(long extra=0)
         {
             if(Route.Count<=Index)return new TrialRational(Anchor);
             var p=Route[Index-1];var q=Route[Index];
-            long t=Math.Max(0,Math.Min(Duration,SegmentUs+(Reversing?-extra:extra))),length=TrialPoint.Length(p,q);
-            if(t>=Duration || length==0)return new TrialRational(q);
-            BigInteger d=(BigInteger)length*1000000;
-            return new TrialRational(p.X*d+(BigInteger)(q.X-p.X)*2800000*t,p.Z*d+(BigInteger)(q.Z-p.Z)*2800000*t,d);
+            var duration = TravelUs;
+            TrialFraction phase = SegmentUs + (Reversing ? -extra : extra);
+            if (Reversing && ReverseFromWaypoint) phase += duration - duration.Ceiling();
+            if (phase <= 0) return new TrialRational(p);
+            if (phase >= duration) return new TrialRational(q);
+            var progress = phase / duration;
+            return TrialRational.Blend(new TrialRational(p), new TrialRational(q), progress.Numerator, progress.Denominator);
+        }
+        internal TrialTrajectory Trajectory(long now)
+        {
+            var from = At();
+            if (Removed || Index >= Route.Count) return new TrialTrajectory(from, from, now, now);
+            var duration = TravelUs;
+            var remaining = Reversing
+                ? SegmentUs + (ReverseFromWaypoint ? duration - duration.Ceiling() : (TrialFraction)0)
+                : duration - SegmentUs;
+            var to = new TrialRational(Route[Reversing ? Index - 1 : Index]);
+            return remaining > 0 ? new TrialTrajectory(from, to, now, now + remaining) :
+                new TrialTrajectory(from, from, now, now);
         }
         public void Move(long us)
         {
@@ -67,8 +93,8 @@ namespace Aetherforge.Domain.NavigationTrial
                 if(SegmentUs==0)
                 {
                     Anchor=Route[Index-1];
-                    if(LeashReturning&&Index>1){Index--;SegmentUs=Duration;}
-                    else {Reversing=false;Route.Clear();Index=1;State=LeashReturning?"LeashReturned":"PathPending";}
+                    if(LeashReturning&&Index>1){Index--;SegmentUs=Duration;ReverseFromWaypoint=true;}
+                    else {Reversing=false;ReverseFromWaypoint=false;Route.Clear();Index=1;State=LeashReturning?"LeashReturned":"PathPending";}
                 }
                 return;
             }
@@ -97,12 +123,13 @@ namespace Aetherforge.Domain.NavigationTrial
     }
 
     // Volatile, isolated pilot state. Does not serialize or touch production saves.
-    public sealed class TrialSimulation
+    public sealed partial class TrialSimulation
     {
         private sealed class MotionSpan
         {
             public long Start,Duration;
             public TrialRational[] From=Array.Empty<TrialRational>(),To=Array.Empty<TrialRational>();
+            internal TrialTrajectory[] Paths=Array.Empty<TrialTrajectory>();
         }
         private List<MotionSpan> _motion=new List<MotionSpan>();
         private long[,] _pairBounds=new long[3,3];
@@ -187,27 +214,47 @@ namespace Aetherforge.Domain.NavigationTrial
         {
             if(Complete)return;
             foreach(var a in Actors)RequireRequestCapacity(a);
-            foreach(var a in Actors)a.Goal=GoalAt(Branch,Phase,a.Id);
+            foreach(var a in Actors.Where(a=>!a.Removed))a.Goal=GoalAt(Branch,Phase,a.Id);
             foreach(var a in Actors)
             {
+                if(a.Removed)continue;
                 a.Search=new TrialSearch(Grid,a.Anchor,a.Goal,Branch,NextRequest(a),Actors.Where(b=>b.Id<a.Id).Select(b=>b.Goal).ToArray());
                 a.Route.Clear();a.Index=1;a.SegmentUs=0;a.PendingSince=TimeUs;a.State="PathPending";
             }
         }
         public void Advance(long elapsedUs)
         {
-            if(elapsedUs<0)throw new ArgumentOutOfRangeException(nameof(elapsedUs));
-            if(Paused||Hold.Length>0||Complete)return;
-            _inputUs=checked(_inputUs+elapsedUs);
-            while(_inputUs>=50000 && Hold.Length==0&&!Complete)
-            { _inputUs-=50000; Tick(); }
-            // Hold is a time barrier: no part of this call may become resume debt.
-            // Ordinary marching/paused checkpoints keep their legitimate sub-tick carry.
-            if(Hold.Length>0)_inputUs=0;
+            if (elapsedUs < 0) throw new ArgumentOutOfRangeException(nameof(elapsedUs));
+            if (Paused || Hold.Length > 0 || Complete || elapsedUs == 0) return;
+            long end = checked(TimeUs + elapsedUs);
+            while (TimeUs < end && Hold.Length == 0 && !Complete)
+            {
+                if (TimeUs % 50000 == 0)
+                {
+                    _motion = new List<MotionSpan>();
+                    _intentWaitPriority = Actors.Select(a => Math.Max(a.WaitUs, a.BlockedUs)).ToArray();
+                    _tickMoving = PrepareTick();
+                    if (Hold.Length > 0) break;
+                }
+
+                long boundary = checked(TimeUs - TimeUs % 50000 + 50000);
+                long limit = Math.Min(end, boundary);
+                if (_tickMoving) AdvanceMotion(limit, boundary);
+                else TimeUs = limit;
+                _clockWitnessUs = TimeUs;
+
+                if (TimeUs == boundary)
+                {
+                    if (_tickMoving && Hold.Length == 0) FinishTick();
+                    _tickMoving = false;
+                }
+            }
+            // Preserve the existing terminal residue diagnostic (R71-1).
+            _inputUs = Complete ? end - TimeUs : 0;
         }
-        private void Tick()
+
+        private bool PrepareTick()
         {
-            _motion=new List<MotionSpan>();
             if (Phase == 3 && MacroSelection is TrialMacroSearch selection && !selection.Choice.HasValue)
             {
                 LastExpansions = 0;
@@ -236,20 +283,16 @@ namespace Aetherforge.Domain.NavigationTrial
                 }
                 if (!selection.Choice.HasValue)
                 {
-                    if (Hold.Length == 0) TimeUs += 50000;
-                    return;
+                    return false;
                 }
             }
             if(_regroupRequested){_regroupRequested=false;StartRegroup();}
             if(TimeUs%100000==0) SearchRound();
-            if(Hold.Length>0)return;
-            long remaining=50000;
-            while(remaining>0)
-            {
-                long step=remaining;
-                foreach(var a in Actors)if(a.Route.Count>a.Index)step=Math.Min(step,a.Reversing?a.SegmentUs:a.Duration-a.SegmentUs);
-                MoveInterval(step);remaining-=step;TimeUs+=step;
-            }
+            return Hold.Length == 0;
+        }
+
+        private void FinishTick()
+        {
             if(Actors.All(a=>a.Arrived))
             {
                 if(_regrouping){if(_resumeAfterRegroup)ResumeOriginalGoals();}
@@ -300,85 +343,6 @@ namespace Aetherforge.Domain.NavigationTrial
                 else if(a.Search.Status==TrialSearchStatus.NoPath) {a.State="NoPath";Recover(a,100000);}
             }
         }
-        private void MoveInterval(long us)
-        {
-            var starts=Actors.Select(a=>a.At()).ToArray();
-            var ends=(TrialRational[])starts.Clone();
-            var bounds=new long[3,3];
-            for(int i=0;i<3;i++)for(int j=i+1;j<3;j++)bounds[i,j]=bounds[j,i]=DistanceBound(Actors[i],Actors[j]);
-            // Committed tokens and physical occupants precede applicants. At an empty
-            // entrance use proximity; elsewhere waiting time precedes stable role/Id.
-            var order=Actors.OrderBy(a=>Reservations.Contains(a.Id)?0:InLane(starts[a.Id])?1:2)
-                .ThenBy(a=>Reservations.Contains(a.Id)?Reservations.IndexOf(a.Id):0)
-                .ThenBy(a=>InLane(starts[a.Id])?-Direction(a,starts[a.Id])*(long)(starts[a.Id].X/starts[a.Id].D):
-                    NearEntrance(a,starts[a.Id])?EntranceDistance(a,starts[a.Id]):long.MaxValue)
-                .ThenByDescending(a=>Math.Max(a.WaitUs,a.BlockedUs)).ThenBy(a=>a.Id).ToArray();
-            foreach(var a in order)
-            {
-                if(a.Route.Count<=a.Index)continue;
-                if(LeashedActor>=0&&a.Id!=LeashedActor){a.State="LeashWitness";continue;}
-                if(a.Id==DelayedActor&&TimeUs<DelayUntilUs){a.State="ControlledDelay";continue;}
-                if(Obstructed&&!a.Reversing&&!_regrouping){a.State="Blocked";Recover(a,us);continue;}
-                var from=starts[a.Id];var to=a.At(us);
-                if(a.Id==LeashedActor&&!a.LeashReturning)
-                {
-                    long cost=TrialPoint.Length(a.Route[a.Index-1],to.Rounded)+4;
-                    for(int k=1;k<a.Index;k++)cost+=TrialPoint.Length(a.Route[k-1],a.Route[k]);
-                    var p=to.Rounded;
-                    if(cost>6000000||p.X<_leashArea.X0+450004||p.X>_leashArea.X1-450004||p.Z<_leashArea.Z0+450004||p.Z>_leashArea.Z1-450004)
-                    {a.LeashReturning=true;a.Reversing=true;a.State="LeashReturning";continue;}
-                }
-                bool entering=Branch==TrialBranch.North&&(InLane(from)||InLane(to));
-                bool admit=entering&&!Reservations.Contains(a.Id);
-                int direction=Direction(a,from);
-                if(entering&&Reservations.Count>0)
-                {
-                    if(direction!=ReservationDirection)
-                    {a.State="ReservationWait";a.WaitUs+=us;continue;}
-                    int position=Reservations.IndexOf(a.Id);
-                    int ahead=admit?Reservations[Reservations.Count-1]:position>0?Reservations[position-1]:-1;
-                    if(ahead>=0)
-                    {
-                        var previous=admit?starts[ahead]:ends[ahead];
-                        var candidate=admit?from:to;
-                        long spacing=admit?900000:800000;
-                        if((admit||InLane(previous))&&direction*(previous.X*candidate.D-candidate.X*previous.D)<spacing*previous.D*candidate.D)
-                        {a.State="ReservationWait";a.WaitUs+=us;continue;}
-                    }
-                }
-                bool safe=true;
-                foreach(var b in Actors)if(a.Id!=b.Id && !TrialRational.Swept(from,to,starts[b.Id],ends[b.Id])){safe=false;break;}
-                if(!safe){a.State="SeparationWait";a.WaitUs+=us;CollisionWaits++;Recover(a,us);continue;}
-                long travel=TrialPoint.Length(from.Rounded,to.Rounded)+4;
-                foreach(var b in Actors)if(a.Id!=b.Id)
-                {
-                    // A valid path witness certifies navigable distance, not a Euclidean shortcut.
-                    long initial=bounds[a.Id,b.Id];
-                    long other=TrialPoint.Length(starts[b.Id].Rounded,ends[b.Id].Rounded)+4;
-                    if(initial>8000000-travel-other){safe=false;break;}
-                }
-                if(!safe){a.State="CohesionWait";a.WaitUs+=us;CohesionWaits++;continue;}
-                // Admission commits with the accepted intention, never with a rejected one.
-                if(admit){Reservations.Add(a.Id);ReservationDirection=direction;PeakReservations=Math.Max(PeakReservations,Reservations.Count);}
-                a.WaitUs=0;
-                ends[a.Id]=to;bool reverse=a.Reversing;a.Move(us);
-                if(reverse&&a.Route.Count==0&&!a.LeashReturning)Replan(a,a.Anchor);
-            }
-            // Tokens remain ordered until the LAST member leaves, including inter-stage checkpoints.
-            if(Reservations.Count>0 && Actors.All(a=>ReservationDirection>0?a.At().X>=31500000*a.At().D:a.At().X<=22500000*a.At().D)) {Reservations.Clear();ReservationDirection=0;}
-            for(int i=0;i<3;i++)for(int j=i+1;j<3;j++)
-            {
-                long motion=TrialPoint.Length(starts[i].Rounded,Actors[i].At().Rounded)+TrialPoint.Length(starts[j].Rounded,Actors[j].At().Rounded)+8;
-                long carried=bounds[i,j]<=long.MaxValue-motion?bounds[i,j]+motion:long.MaxValue;
-                // Re-use a valid Lipschitz certificate until it approaches the ceiling.
-                // Geometry/path recertification is synchronous and creates no hidden search.
-                _pairBounds[i,j]=_pairBounds[j,i]=carried<7000000?carried:Math.Min(carried,FreshDistanceBound(Actors[i],Actors[j]));
-                _pairCertificates[i,j]=new PairCertificate(Actors[i].At(),Actors[j].At(),_pairBounds[i,j]);
-            }
-            _motion.Add(new MotionSpan{Start=TimeUs,Duration=us,From=starts,To=Actors.Select(a=>a.At()).ToArray()});
-            if(_regrouping&&!Actors.Any(a=>a.Search?.Status==TrialSearchStatus.Pending))
-            {_regroupUs+=us;if(_regroupUs>=8000000)Hold="NavigationBlocked";}
-        }
         private static bool InLane(TrialRational p)=>p.X>=22500000*p.D&&p.X<=31500000*p.D&&p.Z>=20000000*p.D&&p.Z<=21600000*p.D;
         private static int Direction(TrialActor a,TrialRational p)
         {
@@ -390,12 +354,15 @@ namespace Aetherforge.Domain.NavigationTrial
         private bool NearEntrance(TrialActor a,TrialRational p)=>Branch==TrialBranch.North&&p.Z>=20000000*p.D&&p.Z<=21600000*p.D&&
             (InLane(p)||EntranceDistance(a,p)<=1000000);
         private static long EntranceDistance(TrialActor a,TrialRational p)=>(long)BigInteger.Abs(p.X/p.D-(Direction(a,p)>0?22500000:31500000));
-        public TrialRational PresentationPosition(int actor)
+        public TrialRational PresentationPosition(int actor) => Actors[actor].At();
+
+        public TrialRational AppliedPosition(int actor, TrialFraction at)
         {
-            long at=TimeUs-50000+Math.Min(_inputUs,50000);
-            foreach(var span in _motion)if(at>=span.Start&&at<=span.Start+span.Duration)
-                return TrialRational.Blend(span.From[actor],span.To[actor],at-span.Start,span.Duration);
-            return Actors[actor].At();
+            if (at.CompareTo(TimeUs) == 0) return Actors[actor].At();
+            foreach (var span in _motion)
+                if (at >= span.Start && at <= checked(span.Start + span.Duration))
+                    return span.Paths[actor].At(at);
+            throw new ArgumentOutOfRangeException(nameof(at), "Outside the retained motion window");
         }
         public long DistanceBound(TrialActor a,TrialActor b)
         {
@@ -471,7 +438,14 @@ namespace Aetherforge.Domain.NavigationTrial
             var c=(TrialSimulation)MemberwiseClone();c.Actors=Actors.Select(a=>a.Clone()).ToArray();c.Reservations=new List<int>(Reservations);c._stops=(TrialPoint[])_stops.Clone();c._pairBounds=(long[,])_pairBounds.Clone();c._originalGoals=(TrialPoint[])_originalGoals.Clone();
             c._pairCertificates=(PairCertificate?[,])_pairCertificates.Clone();
             c.MacroSelection=MacroSelection?.Clone();
-            c._motion=_motion.Select(s=>new MotionSpan{Start=s.Start,Duration=s.Duration,From=(TrialRational[])s.From.Clone(),To=(TrialRational[])s.To.Clone()}).ToList();return c;
+            c._motion=_motion.Select(s=>new MotionSpan{Start=s.Start,Duration=s.Duration,
+                From=(TrialRational[])s.From.Clone(),To=(TrialRational[])s.To.Clone(),Paths=(TrialTrajectory[])s.Paths.Clone()}).ToList();
+            c._waitUntil=(long[])_waitUntil.Clone();c._waitKeys=(long[])_waitKeys.Clone();
+            c._intentWaitPriority=(long[])_intentWaitPriority.Clone();
+            c._contacts=new List<TrialMovementContact>(_contacts);
+            c._pendingReservations=new List<int>(_pendingReservations);c._releases=new List<TrialReservationRelease>(_releases);
+            c._physicalHolders=new List<int>(_physicalHolders);
+            return c;
         }
         public static TrialSimulation Restore(TrialSimulation checkpoint,TrialGrid grid,long generation=1) {
             if(checkpoint==null||grid==null)throw new InvalidOperationException("Missing navigation checkpoint/graph");
@@ -484,7 +458,7 @@ namespace Aetherforge.Domain.NavigationTrial
         {
             void Require(bool valid){if(!valid)throw new InvalidOperationException("Invalid navigation checkpoint");}
             bool Point(TrialPoint p)=>p.X>=0&&p.X<=62000000&&p.Z>=0&&p.Z<=28000000&&Grid.Map.Clear(p);
-            Require(Enum.IsDefined(typeof(TrialBranch),Branch)&&MapGeneration>0&&TimeUs>=0&&TimeUs%50000==0&&_inputUs>=0&&(_inputUs<50000||Complete));
+            Require(Enum.IsDefined(typeof(TrialBranch),Branch)&&MapGeneration>0&&TimeUs>=0&&TimeUs==_clockWitnessUs&&_inputUs>=0&&(_inputUs==0||Complete));
             Require(Hold==""||Hold=="NavigationBlocked"||Hold=="NavigationBudgetExceeded");
             Require(Hold.Length==0||_inputUs==0);
             Require(Phase>=0&&Phase<=_stops.Length&&_stops.Length==10&&_stops.All(Point));
@@ -493,8 +467,17 @@ namespace Aetherforge.Domain.NavigationTrial
             Require(_pairCertificates.GetLength(0)==3&&_pairCertificates.GetLength(1)==3);
             Require(LeashedActor>=-1&&LeashedActor<3&&_regroupUs>=0&&_regroupUs<=8050000&&(_originalGoals.Length==0||_originalGoals.Length==3)&&_originalGoals.All(Point));
             Require(Reservations.Count<=3&&Reservations.Distinct().Count()==Reservations.Count&&Reservations.All(id=>id>=0&&id<3));
-            Require(Reservations.Count==0?ReservationDirection==0:Branch==TrialBranch.North&&Math.Abs(ReservationDirection)==1);
+            Require(Reservations.Count+_physicalHolders.Count==0?ReservationDirection==0:Branch==TrialBranch.North&&Math.Abs(ReservationDirection)==1);
+            Require(_physicalHolders.Distinct().Count()==_physicalHolders.Count&&_physicalHolders.All(id=>
+                id>=0&&id<3&&!Reservations.Contains(id)&&!Actors[id].Removed));
             Require(PeakReservations>=Reservations.Count&&PeakReservations<=3&&CohesionWaits>=0&&CollisionWaits>=0&&LastExpansions>=0&&LastExpansions<=8192);
+            Require(_waitUntil.Length==3&&_waitKeys.Length==3&&_intentWaitPriority.Length==3&&
+                _waitUntil.All(t=>t>=0)&&_waitKeys.All(k=>k>=0)&&_intentWaitPriority.All(t=>t>=0));
+            Require(_pendingReservations.Distinct().Count()==_pendingReservations.Count&&
+                _pendingReservations.All(id=>id>=0&&id<3&&!Actors[id].Removed&&!Reservations.Contains(id)));
+            Require(_contacts.All(c=>c.PublishedUs>0&&c.PublishedUs<=TimeUs&&c.Actor>=0&&c.Actor<3&&c.RequestKey>0&&
+                c.Cause.Blocked&&c.Proposal.SafeThroughUs==c.PublishedUs-1));
+            Require(_releases.All(r=>r.TimeUs>=0&&r.TimeUs<=TimeUs&&Math.Abs(r.Direction)==1&&r.Actor>=0&&r.Actor<3));
             MacroSelection?.Validate(Grid,Actors,Phase,Branch,TimeUs,Hold,Reservations.Count);
             for(int i=0;i<3;i++)
             {
@@ -503,7 +486,7 @@ namespace Aetherforge.Domain.NavigationTrial
                 Require(a.State=="PathPending"||a.State=="Moving"||a.State=="Arrived"||a.State=="RecoveryBacktrack"||a.State=="LeashReturned"||
                     a.State=="RequestCancelled"||a.State=="NoPath"||a.State=="LeashWitness"||a.State=="ControlledDelay"||a.State=="Blocked"||
                     a.State=="LeashReturning"||a.State=="ReservationWait"||a.State=="SeparationWait"||a.State=="CohesionWait"||
-                    a.State=="RecoveryReplan"||a.State=="RecoveryAlternative"||a.State=="RecoveryRegroup");
+                    a.State=="RecoveryReplan"||a.State=="RecoveryAlternative"||a.State=="RecoveryRegroup"||a.State=="Withdrawn");
                 Require(a.Heading.X>=-62000000&&a.Heading.X<=62000000&&a.Heading.Z>=-28000000&&a.Heading.Z<=28000000);
                 Require(Point(a.Anchor)&&Point(a.Goal)&&Point(a.SafeAnchor)&&a.Index>=1&&a.Index<=Math.Max(1,a.Route.Count)&&a.SegmentUs>=0);
                 Require(a.Route.All(Point));
@@ -513,7 +496,7 @@ namespace Aetherforge.Domain.NavigationTrial
                 Require(!a.Reversing||a.Index<a.Route.Count);
                 Require(!a.ReplanTail||a.Search!=null&&a.Route.Count>0&&a.Index<=a.Route.Count&&a.Search.Start.Equals(a.Route[Math.Min(a.Index,a.Route.Count-1)]));
                 Require(a.Route.Count==0||a.Reversing||a.ReplanTail||a.Route[a.Route.Count-1].Equals(a.Goal));
-                Require(!a.Arrived||a.Anchor.Equals(a.Goal));
+                Require(a.Removed||!a.Arrived||a.Anchor.Equals(a.Goal));
                 Require(Point(a.At().Rounded));
                 if(a.Search!=null)a.Search.Validate(Grid,Branch,a.RequestKey,a.Goal);
                 if(a.Search!=null&&a.Route.Count==0)Require(a.Search.Start.Equals(a.Anchor));
@@ -524,10 +507,11 @@ namespace Aetherforge.Domain.NavigationTrial
                     var certificate=_pairCertificates[i,j];
                     Require(certificate==null?_pairBounds[i,j]==long.MaxValue:certificate.Matches(a.At(),Actors[j].At(),_pairBounds[i,j]));
                 }
-                for(int j=0;j<i;j++)Require(TrialRational.Swept(a.At(),a.At(),Actors[j].At(),Actors[j].At()));
+                for(int j=0;j<i;j++)Require(a.Removed||Actors[j].Removed||TrialRational.Swept(a.At(),a.At(),Actors[j].At(),Actors[j].At()));
             }
+            if(_plan!=null)Require(_tickMoving&&_plan.Start<TimeUs&&TimeUs<_plan.End&&_plan.IsCurrent(this));
             if(Hold.Length==0&&LeashedActor<0)
-                for(int i=0;i<3;i++)for(int j=i+1;j<3;j++)Require(FreshDistanceBound(Actors[i],Actors[j])<=8000000);
+                for(int i=0;i<3;i++)for(int j=i+1;j<3;j++)Require(Actors[i].Removed||Actors[j].Removed||FreshDistanceBound(Actors[i],Actors[j])<=8000000);
             for(int k=0;k<Reservations.Count;k++)
             {
                 var a=Actors[Reservations[k]];
@@ -537,8 +521,10 @@ namespace Aetherforge.Domain.NavigationTrial
             }
         }
         public string Fingerprint => $"{Grid.Map.Hash}:{MapGeneration}:{TimeUs}:{_inputUs}:{Phase}:{Branch}:{Hold}:{Paused}:{_cursor}:{ReservationDirection}:{string.Join(",",Reservations)}:{Budget}:{Obstructed}:{_resumed}:{LeashedActor}:{_leashArea.Id}:{DelayedActor}:{DelayUntilUs}:"+
-            $"{_regroupRequested}:{_regrouping}:{_resumeAfterRegroup}:{_regroupUs}:"+string.Join(";",_originalGoals)+":"+string.Join(",",_pairBounds.Cast<long>())+":"+string.Join("|",Actors.Select(a=>$"{a.Id}:{a.At()}:{a.Heading}:{a.Goal}:{a.SafeAnchor}:{a.Index}:{a.SegmentUs}:{a.PendingSince}:{a.RequestKey}:{a.State}:{a.BlockedUs}:{a.Recovery}:{a.Reversing}:{a.ReplanTail}:{a.LeashReturning}:"+
+            $"{_regroupRequested}:{_regrouping}:{_resumeAfterRegroup}:{_regroupUs}:"+string.Join(";",_originalGoals)+":"+string.Join(",",_pairBounds.Cast<long>())+":"+string.Join("|",Actors.Select(a=>$"{a.Id}:{a.At()}:{a.Heading}:{a.Goal}:{a.SafeAnchor}:{a.Index}:{a.SegmentUs}:{a.PendingSince}:{a.RequestKey}:{a.State}:{a.BlockedUs}:{a.Recovery}:{a.Reversing}:{a.ReplanTail}:{a.LeashReturning}:{a.ReverseFromWaypoint}:{a.Removed}:"+
                 a.WaitUs+":"+string.Join(";",a.Route)+":"+a.Search?.Fingerprint))+
+            $"|FC:{_tickMoving}:{string.Join(",",_waitUntil)}:{string.Join(",",_waitKeys)}:{string.Join(",",_intentWaitPriority)}:{string.Join(",",_pendingReservations)}:{string.Join(",",_physicalHolders)}:"+
+            string.Join(";",_contacts)+":"+string.Join(";",_releases)+
             (MacroSelection == null ? "" : "|J0:" + MacroSelection.Fingerprint);
     }
 }

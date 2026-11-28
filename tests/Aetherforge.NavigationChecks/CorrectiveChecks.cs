@@ -39,16 +39,17 @@ internal static class CorrectiveChecks
             var restored=TrialSimulation.Restore(bulk.Checkpoint(),grid);
             long time=bulk.TimeUs;string[] at=bulk.Actors.Select(a=>a.At().ToString()).ToArray();
             foreach(var s in new[]{bulk,split,restored}){s.Budget=512;s.Obstructed=false;check(s.Resume(),"F1 Resume");s.Advance(0);check(s.TimeUs==time&&at.SequenceEqual(s.Actors.Select(a=>a.At().ToString())),"F1 Resume/Advance(0) cannot move");}
-            bulk.Advance(17321);restored.Advance(17321);check((long)Get(bulk,"_inputUs")==17321,"F1 new legitimate carry retained");
-            var carry=TrialSimulation.Restore(bulk.Checkpoint(),grid);check(carry.Fingerprint==bulk.Fingerprint,"F1 marching carry restored");
+            bulk.Advance(17321);restored.Advance(17321);check(bulk.TimeUs==time+17321&&(long)Get(bulk,"_inputUs")==0,"F1 new sub-tick time advances once");
+            var carry=TrialSimulation.Restore(bulk.Checkpoint(),grid);check(carry.Fingerprint==bulk.Fingerprint,"F1 partial motion restored");
             bulk.Advance(32679);restored.Advance(32679);carry.Advance(10000);carry.Advance(22679);
             check(bulk.Fingerprint==restored.Fingerprint&&bulk.Fingerprint==carry.Fingerprint,"F1 delta after Resume consumed once");
-            evidence.Add(new{finding="F1",obstruction,holdAt=time,carry=17321,advanceZeroMoved=false});
+            evidence.Add(new{finding="F1",obstruction,holdAt=time,partialAdvanceUs=17321,advanceZeroMoved=false});
         }
         var nearest=Fixture((TrialPoint.M(22.4m,20.45m),TrialPoint.M(23.5m,20.45m)),(TrialPoint.M(22.8m,21.15m),TrialPoint.M(23.8m,21.15m)),(TrialPoint.M(20,20.8m),TrialPoint.M(21,20.8m)));
         nearest.Advance(50000);
         check(nearest.Reservations.SequenceEqual(new[]{1}),"F2 physical occupant owns the committed token, rejected applicant owns none");
-        check(nearest.Actors[1].At().MetresX>22.8&&nearest.Actors[0].At().MetresX==22.4,"F2 occupied lane progresses without overtaking");
+        check(nearest.Actors[1].At().MetresX>22.8&&nearest.Actors[0].At().MetresX<=22.5,
+            "F2 occupied lane progresses while applicant approaches the entrance");
         evidence.Add(new{finding="F2",reservations=nearest.Reservations.ToArray(),actors=nearest.Actors.Select(a=>new{a.Id,a.State,x=a.At().MetresX,z=a.At().MetresZ}).ToArray()});
         Suffix(nearest,4);
         var nearestWest=Fixture((TrialPoint.M(31.6m,20.45m),TrialPoint.M(30.5m,20.45m)),(TrialPoint.M(31.2m,21.15m),TrialPoint.M(30.2m,21.15m)),(TrialPoint.M(34,20.8m),TrialPoint.M(33,20.8m)));
@@ -69,7 +70,8 @@ internal static class CorrectiveChecks
         check(!rejected.Reservations.Contains(0),"F2 rejected intention cannot commit admission");
         var waiting=Fixture((TrialPoint.M(10,14),TrialPoint.M(12,14)),(TrialPoint.M(11,14),TrialPoint.M(9,14)),(TrialPoint.M(10,16),TrialPoint.M(12,16)));
         waiting.Actors[1].BlockedUs=900000;waiting.Advance(50000);
-        check(waiting.Actors[1].At().MetresX<11&&waiting.Actors[0].At().MetresX==10,"F3 older waiter precedes role outside N");
+        check(waiting.Actors[1].At().MetresX<11&&waiting.Actors[0].At().MetresX>10&&
+            waiting.Contacts.Count>0, "F3 simultaneous approach advances to the certified prefix before arbitration");
         evidence.Add(new{finding="F3-wait",actors=waiting.Actors.Select(a=>new{a.Id,a.State,x=a.At().MetresX,a.WaitUs}).ToArray()});
         foreach(int dir in new[]{1,-1})
         {

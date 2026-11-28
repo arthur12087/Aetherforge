@@ -130,9 +130,9 @@ de 16.667 µs. Para quatro capturas gráficas, acrescentar essa opção aos coma
 acima. A cena mede vértices reais dos meshes e quads de Label3D com margem de 4 px,
 incluindo yaw, pausa/resize, Tab/reset e restore; não mede pixels de glifos/leitura.
 
-Hold descarta somente o saldo do Advance que cruza a barreira, conservando resíduos
-de marcha/pausa. Reservas são confirmadas depois de aceitar a intenção; ocupantes,
-proximidade da entrada e espera determinam a ordem, nos sentidos leste e oeste.
+Hold descarta o saldo do Advance que cruza a barreira. Ocupação, proximidade
+da entrada e espera determinam a ordem de admissão em ambos os sentidos.
+O token é confirmado junto com o primeiro microssegundo de movimento aceito.
 Pedidos antigos são cancelados antes da expansão/publicação, com nova busca quando
 necessária. Restore valida uma cópia completa antes de publicá-la. A ida/volta explícita
 dos checks é uma fixture, sem solver de recuperação geral automático.
@@ -149,13 +149,18 @@ prioridade impedem que uma chegada obstrua a rota de outro integrante.
 
 `TrialMotion.cs` mantém posições racionais, tempo de segmento, heading lógico,
 pedidos, heap/parents/closed, cursor de orçamento, índices e tokens de travessia.
-O avanço usa fronteiras de 50 ms subdivididas nos waypoints; apresentação natural
-interpola somente subsegmentos já certificados, com um passo de atraso. Render
-não escreve no domínio. Pausa conserva inclusive o resíduo de tempo.
+O relógio aceita microssegundos inteiros e conserva as cadências ancoradas
+de 50 ms para intenções e 100 ms para busca. A trajetória mantém a velocidade
+analítica até o waypoint e fica imóvel até a próxima abertura inteira. A cena
+apresenta a pose já confirmada no instante atual. `AppliedPosition` permite
+amostrar os subtrechos certificados da janela corrente. A pausa descarta o
+tempo de parede.
 
 A admissão em N mantém ordem/direção e distância longitudinal mínima de 0,90 m;
-o predicado de discos é contínuo e conserva o mínimo geral de 0,80 m. A fila
-permanece até o último membro sair. Não se inverte dentro da faixa reservada.
+o predicado de discos é contínuo e conserva o mínimo geral de 0,80 m. O último
+ocupante libera o sentido no primeiro microssegundo em que alcançar o limiar
+de saída, ou quando morrer ou for retirado. A fila pendente continua e o
+primeiro avanço confirmado do próximo ingresso publica seu token.
 Coesão usa testemunhas de caminho da grade e limites superiores conservadores
 transportados por comprimento percorrido; nunca distância euclidiana através
 de um sólido. Recertifica perto de 7 m, antes do teto de 8 m. Uma fixture atrasa
@@ -179,6 +184,23 @@ timeout, checkpoint durante N, suffix idêntico com partições distintas de tem
 checkpoint destacado e rejeição de geração divergente. O runner gráfico captura
 também pausa/restore e fixtures identificadas de bloqueio, Hold e leash.
 
+### FirstContact temporal no ensaio
+
+`TrialFirstContact.cs` calcula o primeiro contato de discos e bordas. Usa
+racionais e raízes quadráticas em tempo absoluto, preserva empates e relata
+o primeiro inteiro inválido quando existir na primeira violação contínua.
+`TrialMotionPlanning.cs` avança as intenções simultâneas até o último inteiro
+do prefixo seguro. A célula de conflito escolhe o conjunto seguro em ordem
+de prioridade e publica a espera ao concluir a célula. A retomada parte da
+posição aplicada. O checkpoint conserva o trecho, a espera e as filas.
+
+`FirstContactChecks.cs` registra no campo `firstContact` de `checks.json` a
+consulta FC-04 do contrato e uma travessia submicrossegundo equivalente com
+rotas do ensaio. Inclui partições irregulares, restauração antes e depois
+da célula, pausa, retomada e amostragem do ponto intermediário. As sondas
+de N exercitam os dois sentidos, saída e morte no mesmo instante, ocupante
+remanescente e folga impedida pelo ator que acabou de sair.
+
 ### Calibração e limites para revisão
 
 O orçamento inicial de 8.192 expansões foi medido: uma fronteira fria excedeu
@@ -192,11 +214,9 @@ O ensaio torna explícitas estas diferenças que exigem revisão antes de C3-B:
 
 - A escolha macro cobre a janela em J0. Recuperação com retorno automático
   ordenado depois de entrar em N pertence ao próximo recorte.
-- O swept-disc rejeita conservadoramente a intenção inteira quando há contato;
-  não calcula ainda o último microssegundo válido/normal/ObstacleId de FirstContact.
-  Segurança e progresso das fixtures passaram; a equivalência temporal completa
-  de C2 continua pendente. Alternativa: manter a rejeição conservadora no piloto
-  e implementar o solver de primeiro contato antes de acoplar ações.
+- A sonda de morte usa retirada autoritativa direta no timestamp da fixture.
+  Impacto, HP, cancelamento de ação do morto e feedback pertencem à integração
+  de combate. O resíduo terminal histórico R71-1 continua registrado.
 - A recuperação recua no máximo o segmento atual, menor que 0,15 m; não implementa
   ainda seleção geral de posto alternativo em até 1,5 m. A reunião está implementada
   fora do corredor; em N bloqueado preserva direção e entra em Hold.
@@ -214,7 +234,9 @@ O ensaio torna explícitas estas diferenças que exigem revisão antes de C3-B:
   conta corpos e placas separadamente. Não certifica legibilidade, input humano,
   DPI físico ou gate 30-C.
 
-As medições gráficas usam avanço fixo de 50 ms por frame, não tempo natural 1×.
+Os smokes padrão usam avanço fixo de 50 ms por frame. A opção `-Interpolated`
+usa 16.667 µs por frame. `render.json` mede navegação e apresentação por frame
+e detalha clone/restore no corredor e no terminal.
 Capturas sincronizadas e aquecimento podem gerar outliers; o JSON descreve o
 método e separa a jornada das fixtures de falha. Sem benchmark geral, sessão de
 20 minutos, medição de consumo energético ou aceite independente.
