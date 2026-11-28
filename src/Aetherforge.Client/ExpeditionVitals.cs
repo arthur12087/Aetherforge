@@ -57,6 +57,7 @@ public partial class ExpeditionVitals : Control
     public bool VisibleDamage { get; private set; }
     public bool VisibleHealing { get; private set; }
     private readonly int[] _feedbackPerActor = new int[ActorLimit];
+    private int _activeNumberTargets;
 
     private sealed class ActorPlate
     {
@@ -412,6 +413,10 @@ public partial class ExpeditionVitals : Control
     private void PlaceNumbers()
     {
         Array.Clear(_numberCovered);
+        _activeNumberTargets = 0;
+        if (_spatial != null)
+            foreach (var number in _numbers)
+                if (number.Active) _activeNumberTargets |= 1 << number.Actor;
         int count = 0;
         for (int i = 0; i < NumberLimit; i++)
         {
@@ -502,7 +507,7 @@ public partial class ExpeditionVitals : Control
         if (candidate == SpatialStationaryCandidate)
         {
             if (keep) travel = number.Travel;
-            else if (!TrySpatialSideChannel(number.Actor, size, actor.Anchor.Y - size.Y * .65f, out travel))
+            else if (!TrySpatialSideChannel(number.Actor, size, actor.Anchor.Y - size.Y * .65f, out travel, forNumber: true))
             {
                 reservation = default;
                 ambiguous = false;
@@ -547,13 +552,18 @@ public partial class ExpeditionVitals : Control
         if (!Fits(reservation)) return false;
         bool sideChannel = _spatial != null && (candidate < 8 || candidate >= LegacyNumberCandidates);
         if ((candidate is >= 8 and < LegacyNumberCandidates && !OwnsHorizontalBand(number.Actor, travel)) ||
-            (sideChannel && !OwnsSideChannel(number.Actor, travel, rise))) { ambiguous = true; return false; }
+            (sideChannel && !OwnsSideChannel(number.Actor, travel, rise, forNumber: true))) { ambiguous = true; return false; }
         // No interpolation through protected regions when the actor/camera moves. If the
         // swept envelope is blocked, search again and snap to a currently safe candidate.
         return !keep || !number.Reservation.HasArea() || Fits(number.Reservation.Merge(reservation));
     }
 
-    private bool TrySpatialSideChannel(int target, Vector2 size, float preferredY, out Rect2 channel)
+    // Keep the anchor of a falling target while its feedback is active. An expired corpse
+    // has neither identification nor feedback to make a number in its vicinity ambiguous.
+    private bool CompetesForAnchor(int slot, bool forNumber) => _actors[slot].Projected &&
+        (!forNumber || _spatial == null || _actors[slot].Health > 0 || (_activeNumberTargets & (1 << slot)) != 0);
+
+    private bool TrySpatialSideChannel(int target, Vector2 size, float preferredY, out Rect2 channel, bool forNumber = false)
     {
         var actor = _actors[target];
         float padding = U(3), clearance = U(.02f);
@@ -582,7 +592,7 @@ public partial class ExpeditionVitals : Control
             float gap = right ? nearEdgeX - actor.Head.End.X : actor.Head.Position.X - nearEdgeX;
             if (gap < padding || gap > U(96) || gap >= bestCost) return;
             float minY = _safe.Position.Y + padding, maxY = _safe.End.Y - size.Y - padding;
-            if (!ClipToOwnedRows(target, nearEdgeX, size.Y, clearance, ref minY, ref maxY)) return;
+            if (!ClipToOwnedRows(target, nearEdgeX, size.Y, clearance, ref minY, ref maxY, forNumber)) return;
             Consider(Math.Clamp(preferredY, minY, maxY));
             // In a fixed column, the closest free row is the preferred row or an edge of an obstacle.
             for (int i = 0; i < ActorLimit; i++)
@@ -602,19 +612,19 @@ public partial class ExpeditionVitals : Control
                 float cost = Math.Abs(y - preferredY) + gap;
                 if (cost >= bestCost) return;
                 var rect = new Rect2(x, y, size.X, size.Y);
-                if (!Fits(rect.Grow(padding)) || !OwnsSideChannel(target, rect)) return;
+                if (!Fits(rect.Grow(padding)) || !OwnsSideChannel(target, rect, forNumber: forNumber)) return;
                 best = rect;
                 bestCost = cost;
             }
         }
     }
 
-    private bool ClipToOwnedRows(int target, float edgeX, float height, float clearance, ref float minY, ref float maxY)
+    private bool ClipToOwnedRows(int target, float edgeX, float height, float clearance, ref float minY, ref float maxY, bool forNumber)
     {
         var anchor = _actors[target].Anchor;
         for (int i = 0; i < ActorLimit; i++)
         {
-            if (i == target || !_actors[i].Projected) continue;
+            if (i == target || !CompetesForAnchor(i, forNumber)) continue;
             var other = _actors[i].Anchor;
             var axis = anchor - other;
             var midpoint = (anchor + other) / 2;
@@ -627,7 +637,7 @@ public partial class ExpeditionVitals : Control
         return minY <= maxY;
     }
 
-    private bool OwnsSideChannel(int target, Rect2 rect, float rise = 0)
+    private bool OwnsSideChannel(int target, Rect2 rect, float rise = 0, bool forNumber = false)
     {
         var anchor = _actors[target].Anchor;
         var nearEdge = new Vector2(rect.Position.X > anchor.X ? rect.Position.X : rect.End.X, rect.GetCenter().Y);
@@ -640,7 +650,7 @@ public partial class ExpeditionVitals : Control
         {
             float distance = anchor.DistanceSquaredTo(point);
             for (int i = 0; i < ActorLimit; i++)
-                if (i != target && _actors[i].Projected && _actors[i].Anchor.DistanceSquaredTo(point) <= distance)
+                if (i != target && CompetesForAnchor(i, forNumber) && _actors[i].Anchor.DistanceSquaredTo(point) <= distance)
                     return false;
             return true;
         }
@@ -654,7 +664,7 @@ public partial class ExpeditionVitals : Control
         float center = rect.GetCenter().X, distance = Math.Abs(center - head.GetCenter().X);
         for (int i = 0; i < ActorLimit; i++)
         {
-            if (i == target || !_actors[i].Projected) continue;
+            if (i == target || !CompetesForAnchor(i, forNumber: true)) continue;
             // An equal abscissa or a distance tie is ambiguous, never broken by actor index.
             if (Math.Abs(center - _actors[i].Head.GetCenter().X) <= distance + U(.01f)) return false;
         }

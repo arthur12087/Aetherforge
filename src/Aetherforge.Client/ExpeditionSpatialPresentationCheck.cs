@@ -50,6 +50,7 @@ public partial class ExpeditionSpatialPresentationCheck : Node
 
             if (!_fixtureOnly) await CheckRoute();
             await CheckFeedback();
+            if (Stage.RenderSize == new Vector2I(976, 180)) CheckNaturalEntrada();
             Require(_differences.Count == 0, string.Join(" | ", _differences.Take(4)));
             _verified.Add("29-D and 30-B visible throughout all 20 active samples");
         }
@@ -268,6 +269,51 @@ public partial class ExpeditionSpatialPresentationCheck : Node
             if (frame is 9 or 19) await Capture($"29-D-lethal-{frame}");
         }
         Check(Stage.Hud.SpatialNumbers().All(n => n.Id != lethal), "29-D lethal −10 sampled and expired on the same 650 ms window");
+    }
+
+    private void CheckNaturalEntrada()
+    {
+        // CheckFeedback ends with a fresh prepared attempt. Follow its real event schedule at 30 updates/s.
+        var cases = new[]
+        {
+            (AtUs: 6_570_000L, Actor: 3, Text: "−33", Amount: 33f),
+            (AtUs: 9_070_000L, Actor: 4, Text: "−6", Amount: 6f),
+            (AtUs: 11_070_000L, Actor: 0, Text: "+3", Amount: 3f)
+        };
+        var active = new List<(int Id, int Actor, string Text, long AtUs)>();
+        int expired = 0;
+        for (int sample = 0; sample < 375 && expired < cases.Length; sample++)
+        {
+            var frame = Step(1.0 / 30, null);
+            foreach (var entry in frame.Confirmed)
+            {
+                long atUs = CombatPresentationCoordinator.EventUs(entry);
+                foreach (var expected in cases)
+                {
+                    if (atUs != expected.AtUs || entry.Target != expected.Actor) continue;
+                    bool matches = expected.Actor == 0
+                        ? entry.Kind == "heal" && entry.Amount == expected.Amount && frame.View.StageIndex == 1
+                        : entry.Kind == "ActionResolved" && entry.Spatial is { IsLethal: true } hit && hit.EffectiveAmount == expected.Amount;
+                    if (matches) active.Add((entry.Id, expected.Actor, expected.Text, atUs));
+                }
+            }
+
+            if (active.Count == 0) continue;
+            Trace(frame, "natural-entrada-" + sample);
+            for (int i = active.Count - 1; i >= 0; i--)
+            {
+                var number = active[i];
+                if (frame.VisualUs - number.AtUs < 650_000)
+                {
+                    CheckNumberCoverage($"Entrada natural frame {sample}", [(number.Id, number.Actor, number.Text)]);
+                    continue;
+                }
+                Require(Stage.Hud.SpatialNumbers().All(n => n.Id != number.Id), $"Natural {number.Text} expires at 650 ms");
+                active.RemoveAt(i);
+                expired++;
+            }
+        }
+        Check(expired == cases.Length, "Natural Entrada at 976×180 sampled both lethal hits and the rest heal until expiration");
     }
 
     private void CheckNumberCoverage(string sample, (int Id, int Actor, string Text)[] expected)
