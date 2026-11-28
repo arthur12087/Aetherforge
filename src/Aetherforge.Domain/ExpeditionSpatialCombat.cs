@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Linq;
 using System.Numerics;
 using Aetherforge.Domain.NavigationTrial;
@@ -47,16 +48,17 @@ public sealed partial class ExpeditionSimulation
         internal ExpeditionHold RecoveryReason;
         internal long RecoveryDeadline;
         internal bool Regrouped;
-        internal long EarliestHeavyImpact
+        internal long EarliestHeavyImpact(long now, long shieldAt)
         {
-            get
+            var forecast = Actors.FirstOrDefault(a => a.Profile == ExpeditionActionProfile.Foreman && !a.Motion.Removed);
+            if (forecast == null) return -1;
+            long earliestStart = Math.Max(HeavyDue, now);
+            if (forecast.Pending && forecast.Action is { Profile: ExpeditionActionProfile.ForemanHeavy, Target: Guard } heavy)
             {
-                var forecast = Actors.FirstOrDefault(a => a.Profile == ExpeditionActionProfile.Foreman && !a.Motion.Removed);
-                if (forecast == null || HeavyDue < 0) return -1;
-                if (forecast.Pending && forecast.Action!.Profile == ExpeditionActionProfile.ForemanHeavy && forecast.Action.Target == Guard)
-                    return forecast.Action.ImpactAtUs;
-                return checked(HeavyDue + TrialEncounter.HeavyWindupUs);
+                if (!SpatialCombatRules.Covers(shieldAt, heavy.ImpactAtUs)) return heavy.ImpactAtUs;
+                earliestStart = Math.Max(earliestStart, Math.Max(heavy.RecoveryEndUs, forecast.Ready));
             }
+            return HeavyDue < 0 ? -1 : checked(earliestStart + TrialEncounter.HeavyWindupUs);
         }
 
         internal SpatialCombat(TrialSimulation march, TrialPoint[] spawns, TrialRect area,
@@ -166,11 +168,11 @@ public sealed partial class ExpeditionSimulation
         }
     }
 
-    private void AdvanceSpatialCombat(long horizon)
+    private void AdvanceSpatialCombat(long horizon, List<(ShieldCommand Command, ExpeditionCode Code)>? shields)
     {
         var state = _spatial!;
         var combat = state.Combat!;
-        if (combat.DecisionAt == state.Now || combat.MotionUntil == state.Now) ResolveSpatialBoundary();
+        if (combat.DecisionAt == state.Now || combat.MotionUntil == state.Now) ResolveSpatialBoundary(shields);
         if (TechnicalHold || Phase != ExpeditionPhase.Combat) return;
         long boundary = NextSpatialBoundary();
         long next = Math.Min(horizon, boundary);
@@ -185,7 +187,7 @@ public sealed partial class ExpeditionSimulation
                 actor.Action == null ? TrialYaw.MarchRate : TrialYaw.PreparationRate, duration);
         }
         SetSpatialTime(next);
-        if (next == boundary) ResolveSpatialBoundary();
+        if (next == boundary) ResolveSpatialBoundary(shields);
     }
 
     private long NextSpatialBoundary()
@@ -199,6 +201,7 @@ public sealed partial class ExpeditionSimulation
         }
 
         Include(state.ShieldReady);
+        if (state.PendingShields.Length > 0) Include(state.PendingShields[0].AtUs!.Value);
         Include(state.ShieldEnds);
         Include(state.HealReady);
         Include(combat.FirstInfusionAt);
@@ -225,20 +228,18 @@ public sealed partial class ExpeditionSimulation
         return next;
     }
 
-    private void ResolveSpatialBoundary()
+    private void ResolveSpatialBoundary(List<(ShieldCommand Command, ExpeditionCode Code)>? shields = null)
     {
         var state = _spatial!;
         var combat = state.Combat!;
+        ApplyScheduledShields(shields);
         CancelInvalidSpatialActions();
         EvaluateSpatialShield();
         foreach (var actor in combat.Actors)
         {
-            if (!actor.Pending || actor.Action!.ReleasedAtUs != state.Now) continue;
-            EmitSpatial("ActionReleased", actor.Action);
-        }
-        foreach (var actor in combat.Actors)
-        {
-            if (!actor.Pending || actor.Action!.ImpactAtUs != state.Now) continue;
+            if (!actor.Pending || actor.Action is not ExpeditionSpatialAction action || action.ImpactAtUs != state.Now)
+                continue;
+            if (action.ReleasedAtUs == state.Now) EmitSpatial("ActionReleased", action);
             ResolveSpatialImpact(actor);
             if (Phase != ExpeditionPhase.Combat) return;
         }
@@ -468,7 +469,7 @@ public sealed partial class ExpeditionSimulation
         var support = combat.Actors[Alchemist];
         long scheduled = support.Pending && support.Action!.Profile == ExpeditionActionProfile.Infusion &&
             support.Action.Target == Guard ? support.Action.ImpactAtUs : long.MaxValue;
-        long earliest = combat.EarliestHeavyImpact;
+        long earliest = combat.EarliestHeavyImpact(state.Now, state.ShieldAt);
         bool reserved = earliest >= 0 && earliest - state.Now <= TrialEncounter.ShieldReserveHorizonUs;
         if (SpatialCombatRules.SpendEmergency(Hp(Guard) <= MaxHp(Guard) * .35f, lethal, reserved, scheduled))
             TryActivateSpatialShield(TrialShieldOrigin.AutoEmergency, lethalAction);

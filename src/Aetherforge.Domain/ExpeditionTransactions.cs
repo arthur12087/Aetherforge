@@ -106,6 +106,10 @@ public sealed partial class ExpeditionSimulation
             if (_operations.TryGetValue(operation,out var prior))
                 return prior.Command.SamePayload(command) ? Result(CommandOutcome.Replay,ExpeditionCode.Applied,prior)
                     : Result(CommandOutcome.Rejected,ExpeditionCode.OperationConflict);
+            var pending = _spatial?.PendingShields.FirstOrDefault(shield => shield.OperationId == operation);
+            if (pending != null)
+                return pending.SamePayload(command) ? Result(CommandOutcome.Queued, ExpeditionCode.Queued)
+                    : Result(CommandOutcome.Rejected, ExpeditionCode.OperationConflict);
             if (command.AttemptId!=AttemptId) return Result(CommandOutcome.Rejected,ExpeditionCode.AttemptMismatch);
             try
             {
@@ -127,19 +131,24 @@ public sealed partial class ExpeditionSimulation
                     }
                 }
                 else if (command is RouteCommand route) code=candidate.ApplyRoute(route);
-                else if (command is ShieldCommand) code=candidate.ApplyManualShield();
+                else if (command is ShieldCommand shield)
+                    code = shield.AtUs.HasValue ? candidate.QueueSpatialShield(shield) : candidate.ApplyManualShield();
                 else if (command is ContinuationCommand continuation) code=candidate.ApplyContinuation(continuation);
                 else code=ExpeditionCode.InvalidCommand;
-                if (code!=ExpeditionCode.Applied)
+                if (code!=ExpeditionCode.Applied && code!=ExpeditionCode.Queued)
                     return Result(code==ExpeditionCode.NoChange ? CommandOutcome.NoChange : CommandOutcome.Rejected,code);
                 // A reset starts a distinct revision/receipt namespace.
                 candidate.StateRevision=command is RouteCommand reset && reset.Action==RouteAction.ResetSession ? 0 : checked(StateRevision+1);
-                var receipt=new ExpeditionOperationReceipt(command,candidate.StateRevision,old,equipped,recovered,
-                    command is ShieldCommand ? candidate.ReadSpatialShield() : null);
-                if (candidate.SessionId==SessionId) candidate._operations.Add(operation,receipt);
+                ExpeditionOperationReceipt? receipt = null;
+                if (code == ExpeditionCode.Applied)
+                {
+                    receipt = command is ShieldCommand manual ? candidate.NewShieldReceipt(manual, candidate.StateRevision) :
+                        new ExpeditionOperationReceipt(command, candidate.StateRevision, old, equipped, recovered);
+                    if (candidate.SessionId == SessionId) candidate._operations.Add(operation,receipt);
+                }
                 candidate.ValidateState();
                 if (!Publish(candidate)) return Result(CommandOutcome.Rejected,ExpeditionCode.CheckpointFailed);
-                return Result(CommandOutcome.Applied,ExpeditionCode.Applied,receipt);
+                return Result(code == ExpeditionCode.Queued ? CommandOutcome.Queued : CommandOutcome.Applied, code, receipt);
             }
             catch (OverflowException) { return Result(CommandOutcome.Rejected,ExpeditionCode.NumericOverflow); }
             catch (InvalidOperationException) { return Result(CommandOutcome.Rejected,ExpeditionCode.InvalidState); }

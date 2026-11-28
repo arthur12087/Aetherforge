@@ -28,6 +28,8 @@ public sealed partial class ExpeditionSimulation
         long consumed = 0;
         long horizon = checked(initial.Now + remaining);
         var events = new List<ExpeditionEvent>();
+        var dueShields = initial.PendingShields.Length == 0 ? null : new List<(ShieldCommand Command, ExpeditionCode Code)>();
+        var shieldResults = dueShields == null ? null : new List<CommandResult>();
         AdvanceStopReason reason = AdvanceStopReason.Horizon;
         bool continuation = Terminal;
 
@@ -35,6 +37,7 @@ public sealed partial class ExpeditionSimulation
         {
             var candidate = CloneState();
             var state = candidate._spatial!;
+            dueShields?.Clear();
             int marker = _nextEventId;
             long advanced = 0;
             bool newAttempt = false;
@@ -53,13 +56,13 @@ public sealed partial class ExpeditionSimulation
             {
                 long before = state.Now;
                 candidate.ClampParty();
-                candidate.AdvanceSpatialStep(horizon);
+                candidate.AdvanceSpatialStep(horizon, dueShields);
                 advanced = state.Now - before;
             }
 
             reason = newAttempt ? AdvanceStopReason.AttemptStarted :
                 !continuation && candidate.Terminal ? AdvanceStopReason.Terminal : candidate.SpatialStopReason();
-            bool barrier = newAttempt || candidate.Phase != Phase || candidate.TechnicalHold ||
+            bool barrier = newAttempt || candidate.Phase != Phase || candidate.TechnicalHold || dueShields?.Count > 0 ||
                 candidate.Rewards.Receipts.Count != Rewards.Receipts.Count;
             state.Carry = reason == AdvanceStopReason.Horizon && remaining == advanced ? carry : 0;
             candidate.StateRevision = checked(StateRevision + 1);
@@ -70,6 +73,16 @@ public sealed partial class ExpeditionSimulation
                 break;
             }
             CopyFrom(candidate);
+            if (dueShields?.Count > 0)
+            {
+                var view = ReadView();
+                foreach (var (command, code) in dueShields)
+                {
+                    _operations.TryGetValue(command.OperationId, out var receipt);
+                    shieldResults!.Add(new CommandResult(command.OperationId,
+                        code == ExpeditionCode.Applied ? CommandOutcome.Applied : CommandOutcome.Rejected, code, view, receipt));
+                }
+            }
             events.AddRange(_events.Where(e => e.Id > marker));
             consumed += advanced;
             remaining -= advanced;
@@ -77,7 +90,7 @@ public sealed partial class ExpeditionSimulation
 
         double seconds = (double)consumed / UsPerSecond;
         double discarded = reason == AdvanceStopReason.Horizon ? 0 : Math.Max(0, delta - seconds);
-        return new AdvanceResult(seconds, discarded, reason, StateRevision, events.AsReadOnly());
+        return new AdvanceResult(seconds, discarded, reason, StateRevision, events.AsReadOnly(), shieldResults?.AsReadOnly());
     }
 
     private AdvanceStopReason SpatialStopReason()

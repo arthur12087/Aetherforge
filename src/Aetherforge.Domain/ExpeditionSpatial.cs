@@ -32,6 +32,8 @@ public sealed partial class ExpeditionSimulation
         internal long Now, ContinuationUs, EncounterId, ResultSequence, HealReady, ShieldSequence, LootUntil;
         internal long ShieldAt = -1;
         internal (long Encounter, long At, TrialShieldOrigin Origin, long? CauseAction)? LastAutoShield;
+        // Replace the array on mutation so detached checkpoints can share immutable commands.
+        internal ShieldCommand[] PendingShields = Array.Empty<ShieldCommand>();
         internal double Carry;
         internal TrialShieldOrigin ShieldOrigin;
         internal TrialBranch Branch;
@@ -63,6 +65,7 @@ public sealed partial class ExpeditionSimulation
             StartStage = NextStage = startStage;
             ShieldAt = -1;
             LastAutoShield = null;
+            PendingShields = Array.Empty<ShieldCommand>();
             ShieldOrigin = TrialShieldOrigin.None;
             Carry = 0;
             Branch = TrialBranch.North;
@@ -112,7 +115,7 @@ public sealed partial class ExpeditionSimulation
         ResolveSpatialBoundary();
     }
 
-    private void AdvanceSpatialStep(long horizon)
+    private void AdvanceSpatialStep(long horizon, List<(ShieldCommand Command, ExpeditionCode Code)>? shields)
     {
         var state = _spatial!;
         if (FirstLivingHero() < 0)
@@ -123,7 +126,7 @@ public sealed partial class ExpeditionSimulation
         }
         if (Phase == ExpeditionPhase.Combat)
         {
-            AdvanceSpatialCombat(horizon);
+            AdvanceSpatialCombat(horizon, shields);
             return;
         }
         if (Phase == ExpeditionPhase.Loot)
@@ -266,10 +269,8 @@ public sealed partial class ExpeditionSimulation
 
     private ExpeditionCode ApplyManualShield()
     {
-        if (Paused) return ExpeditionCode.Paused;
-        if (TechnicalHold) return ExpeditionCode.TechnicalHold;
-        if (Phase != ExpeditionPhase.Combat) return ExpeditionCode.NotInCombat;
-        if (Party[0].Health <= 0) return ExpeditionCode.ActorDead;
+        var eligibility = CheckManualShieldContext();
+        if (eligibility != ExpeditionCode.Applied) return eligibility;
         if (_spatial != null) return TryActivateSpatialShield(TrialShieldOrigin.Manual)
             ? ExpeditionCode.Applied : ExpeditionCode.Cooldown;
         if (ShieldCooldown > 0) return ExpeditionCode.Cooldown;
@@ -277,6 +278,46 @@ public sealed partial class ExpeditionSimulation
         _shieldReadyAt = Elapsed + ShieldRecharge;
         Emit("shield", 0, 0, 0, "Escudo de pressão: 65% de mitigação por 4s");
         return ExpeditionCode.Applied;
+    }
+
+    private ExpeditionCode CheckManualShieldContext()
+    {
+        if (Paused) return ExpeditionCode.Paused;
+        if (TechnicalHold) return ExpeditionCode.TechnicalHold;
+        if (Phase != ExpeditionPhase.Combat) return ExpeditionCode.NotInCombat;
+        return Party[Guard].Health <= 0 ? ExpeditionCode.ActorDead : ExpeditionCode.Applied;
+    }
+
+    private ExpeditionCode QueueSpatialShield(ShieldCommand command)
+    {
+        if (_spatial is not SpatialState state || command.AtUs is not long at || at < 0)
+            return ExpeditionCode.InvalidCommand;
+        if (at <= state.Now) return ExpeditionCode.BoundaryPassed;
+        var eligibility = CheckManualShieldContext();
+        if (eligibility != ExpeditionCode.Applied) return eligibility;
+
+        // OrderBy is stable, preserving admission order at the same boundary.
+        state.PendingShields = state.PendingShields.Append(command).OrderBy(shield => shield.AtUs).ToArray();
+        return ExpeditionCode.Queued;
+    }
+
+    private ExpeditionOperationReceipt NewShieldReceipt(ShieldCommand command, long revision)
+        => new ExpeditionOperationReceipt(command, revision, shield: ReadSpatialShield());
+
+    private void ApplyScheduledShields(List<(ShieldCommand Command, ExpeditionCode Code)>? results)
+    {
+        var state = _spatial!;
+        int count = 0;
+        foreach (var shield in state.PendingShields)
+        {
+            if (shield.AtUs != state.Now) break;
+            var code = ApplyManualShield();
+            if (code == ExpeditionCode.Applied)
+                _operations.Add(shield.OperationId, NewShieldReceipt(shield, checked(StateRevision + 1)));
+            results!.Add((shield, code));
+            count++;
+        }
+        if (count > 0) state.PendingShields = state.PendingShields.Skip(count).ToArray();
     }
 
     private bool TryActivateSpatialShield(TrialShieldOrigin origin, long? causeAction = null)
@@ -296,9 +337,10 @@ public sealed partial class ExpeditionSimulation
     private ExpeditionShieldView? ReadSpatialShield()
     {
         if (_spatial is not SpatialState state) return null;
-        long heavy = Phase == ExpeditionPhase.Combat && Party[Guard].Health > 0 ? state.Combat!.EarliestHeavyImpact : -1;
+        long heavy = Phase == ExpeditionPhase.Combat && Party[Guard].Health > 0
+            ? state.Combat!.EarliestHeavyImpact(state.Now, state.ShieldAt) : -1;
         return new ExpeditionShieldView(state.ShieldAt, state.ShieldEnds, state.ShieldReady, state.ShieldSequence, state.ShieldOrigin,
-            state.ShieldOrigin == TrialShieldOrigin.Manual ? null : state.LastAutoShield?.CauseAction,
+            state.ShieldOrigin == TrialShieldOrigin.Manual ? null : state.LastAutoShield?.CauseAction, heavy,
             heavy >= 0 && state.Now >= state.ShieldReady && heavy - state.Now <= TrialEncounter.ShieldReserveHorizonUs,
             heavy >= 0 && state.ShieldReady > heavy && !SpatialCombatRules.Covers(state.ShieldAt, heavy));
     }
@@ -344,12 +386,26 @@ public sealed partial class ExpeditionSimulation
         return new ExpeditionSpatialView(state.Grid.Map.Hash, state.Now, state.Carry, state.ContinuationUs, state.EncounterId,
             state.March?.Branch ?? state.Branch, state.March?.Phase, state.StartStage, state.FarmStage, state.AdvanceTarget,
             state.StopAtEnd, state.Acknowledged, state.ContinuationHeld, state.Hold, state.HealReady, state.Combat?.HeavyDue ?? -1,
-            ReadSpatialShield()!, state.Result, Array.AsReadOnly((int[])state.Failures.Clone()), actors.AsReadOnly());
+            ReadSpatialShield()!, state.Result, Array.AsReadOnly((int[])state.Failures.Clone()), actors.AsReadOnly(),
+            Array.AsReadOnly(state.PendingShields));
     }
 
     private void ValidateSpatialState(bool restore = false)
     {
         var state = _spatial!;
+        if (state.PendingShields.Length > 0)
+        {
+            var operations = new HashSet<string>(StringComparer.Ordinal);
+            long previous = state.Now;
+            foreach (var shield in state.PendingShields)
+            {
+                if (Phase != ExpeditionPhase.Combat || shield.AtUs is not long at || at <= state.Now || at < previous ||
+                    shield.SessionId != SessionId || shield.AttemptId != AttemptId || !ValidId(shield.OperationId) ||
+                    !operations.Add(shield.OperationId) || _operations.ContainsKey(shield.OperationId))
+                    throw new InvalidOperationException("Invalid pending shield command.");
+                previous = at;
+            }
+        }
         if (state.Now < 0 || Elapsed != (double)state.Now / UsPerSecond || state.Carry < 0 || state.Carry >= 1 ||
             double.IsNaN(state.Carry) || state.EncounterId < 1 || state.ContinuationUs < 0 ||
             state.ContinuationUs >= ContinuationDurationUs || state.StartStage < 0 || state.StartStage > StageIndex ||

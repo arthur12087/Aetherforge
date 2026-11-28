@@ -7,14 +7,15 @@ public enum ExpeditionManagement { None, Requested, Active }
 public enum EquipmentAction { Equip, Unequip }
 public enum RouteAction { RequestManagement, CancelManagementRequest, FinishManagement, SetPaused, Retreat, RestartRoute, ResetSession, ResumeNavigation }
 public enum ContinuationAction { AcknowledgeResult, StopAtEnd, ContinueRoute, TryAdvance }
-public enum CommandOutcome { Applied, NoChange, Rejected, Replay }
+public enum CommandOutcome { Applied, NoChange, Rejected, Replay, Queued }
 public enum ExpeditionCode
 {
     Applied, NoChange, InvalidCommand, InvalidOperationId, SessionMismatch, AttemptMismatch,
     OperationConflict, MemberNotFound, InCombat, ManagementRequired, ManagementActive,
     StaleComparison, ItemNotAtExpectedLocation, RoleMismatch, SlotMismatch, BagFull,
     InvalidState, NumericOverflow, CheckpointFailed, CommitIndeterminate,
-    NotInCombat, Cooldown, ActorDead, Paused, TechnicalHold, ResultMismatch, ContinuationHeld
+    NotInCombat, Cooldown, ActorDead, Paused, TechnicalHold, ResultMismatch, ContinuationHeld,
+    Queued, BoundaryPassed
 }
 public enum AdvanceStopReason { Horizon, Paused, Management, Terminal, CheckpointFailed, TechnicalHold, AttemptStarted }
 
@@ -66,11 +67,17 @@ public sealed class RouteCommand : ExpeditionCommand
 
 public sealed class ShieldCommand : ExpeditionCommand
 {
+    /// <summary>Absolute attempt time for a queued spatial command. Null applies immediately.</summary>
+    public long? AtUs { get; }
+
     public ShieldCommand(string operationId, string sessionId, long attemptId)
         : base(operationId, sessionId, attemptId) { }
 
-    internal override bool SamePayload(ExpeditionCommand other) => other is ShieldCommand &&
-        SessionId == other.SessionId && AttemptId == other.AttemptId;
+    public ShieldCommand(string operationId, string sessionId, long attemptId, long atUs)
+        : this(operationId, sessionId, attemptId) { AtUs = atUs; }
+
+    internal override bool SamePayload(ExpeditionCommand other) => other is ShieldCommand shield &&
+        SessionId == shield.SessionId && AttemptId == shield.AttemptId && AtUs == shield.AtUs;
 }
 
 public sealed class ContinuationCommand : ExpeditionCommand
@@ -152,6 +159,11 @@ public sealed class AdvanceResult
     public AdvanceStopReason StopReason { get; }
     public long StateRevision { get; }
     public IReadOnlyList<ExpeditionEvent> Events { get; }
-    internal AdvanceResult(double consumed,double discarded,AdvanceStopReason reason,long revision,IReadOnlyList<ExpeditionEvent> events)
-    { Consumed=consumed; Discarded=discarded; StopReason=reason; StateRevision=revision; Events=events; }
+    public IReadOnlyList<CommandResult> ShieldResults { get; }
+    internal AdvanceResult(double consumed,double discarded,AdvanceStopReason reason,long revision,IReadOnlyList<ExpeditionEvent> events,
+        IReadOnlyList<CommandResult>? shieldResults = null)
+    {
+        Consumed=consumed; Discarded=discarded; StopReason=reason; StateRevision=revision; Events=events;
+        ShieldResults = shieldResults ?? Array.Empty<CommandResult>();
+    }
 }

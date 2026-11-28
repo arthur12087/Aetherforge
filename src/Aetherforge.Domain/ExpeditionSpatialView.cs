@@ -110,14 +110,16 @@ public sealed class ExpeditionShieldView
     public long ActivationSequence { get; }
     public TrialShieldOrigin Origin { get; }
     public long? CauseActionId { get; }
+    public long EarliestHeavyImpactUs { get; }
     public bool ReservedForHeavy { get; }
     public bool AtRisk { get; }
 
     internal ExpeditionShieldView(long activated, long expires, long ready, long sequence,
-        TrialShieldOrigin origin, long? causeActionId, bool reserved, bool risk)
+        TrialShieldOrigin origin, long? causeActionId, long earliestHeavyImpactUs, bool reserved, bool risk)
     {
         ActivatedAtUs = activated; ExpiresAtUs = expires; ReadyAtUs = ready;
         ActivationSequence = sequence; Origin = origin; CauseActionId = causeActionId; ReservedForHeavy = reserved; AtRisk = risk;
+        EarliestHeavyImpactUs = earliestHeavyImpactUs;
     }
 }
 
@@ -157,16 +159,19 @@ public sealed class ExpeditionSpatialView
     public ExpeditionTerminalResult? TerminalResult { get; }
     public IReadOnlyList<int> ConsecutiveFailures { get; }
     public IReadOnlyList<ExpeditionSpatialActor> Actors { get; }
+    public IReadOnlyList<ShieldCommand> PendingShieldCommands { get; }
 
     internal ExpeditionSpatialView(string hash, long simulationUs, double fractionalUs, long continuationUs,
         long encounterId, TrialBranch branch, int? marchWaypoint, int start, int? farm, int advanceTarget, bool stop,
         bool acknowledged, bool held, ExpeditionHold hold, long heal, long heavy, ExpeditionShieldView shield,
-        ExpeditionTerminalResult? result, IReadOnlyList<int> failures, IReadOnlyList<ExpeditionSpatialActor> actors)
+        ExpeditionTerminalResult? result, IReadOnlyList<int> failures, IReadOnlyList<ExpeditionSpatialActor> actors,
+        IReadOnlyList<ShieldCommand> pendingShieldCommands)
     {
         MapHash = hash; SimulationUs = simulationUs; FractionalUs = fractionalUs; ContinuationUs = continuationUs;
         EncounterId = encounterId; Branch = branch; MarchWaypoint = marchWaypoint; StartStage = start;
         FarmStage = farm; AdvanceTarget = advanceTarget; StopAtEnd = stop; ResultAcknowledged = acknowledged;
         ContinuationHeld = held; Hold = hold; HealReadyAtUs = heal; HeavyDueUs = heavy;
         Shield = shield; TerminalResult = result; ConsecutiveFailures = failures; Actors = actors;
+        PendingShieldCommands = pendingShieldCommands;
     }
 }

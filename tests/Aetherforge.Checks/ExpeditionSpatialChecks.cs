@@ -10,6 +10,7 @@ internal static partial class ExpeditionSpatialChecks
         CheckActionBoundaries(first);
         CheckCures(first);
         var (fifth, junction) = RunFiveStages();
+        CheckRangedSourceDiesAtImpact(fifth);
         CheckPatientFallback(first, fifth);
         CheckShield(first, fifth);
         CheckFramePartitions(first, junction);

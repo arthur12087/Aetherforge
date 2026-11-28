@@ -385,6 +385,8 @@ public sealed partial class ExpeditionSimulation
 
     private void ChangePhase(ExpeditionPhase phase, string message)
     {
+        if (_spatial != null && Phase == ExpeditionPhase.Combat && phase != ExpeditionPhase.Combat)
+            _spatial.PendingShields = Array.Empty<ShieldCommand>();
         Phase = phase;
         if (Terminal) Management=ExpeditionManagement.None;
         _phaseBeganAt = Elapsed;

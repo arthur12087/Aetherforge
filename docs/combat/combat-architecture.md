@@ -107,12 +107,12 @@ Não há promessa de imagem/áudio bit idênticos, tempo de CPU fixo ou menor ca
 
 Fila pequena ordenada de prazos basta para cinco atores. A agenda é derivável das ações/status/decisão; snapshot guarda os campos fonte e validadores comparam a reconstrução (sem agendar duas vezes). Cada timestamp T segue C1:
 
-1. Comandos já aceitos no driver, em InputSequence. Sem retrodatação; T futuro só por log de teste. Pausa/retirada impedem impactos do avanço interrompido. Manual elegível altera status antes dos impactos de T.
+1. Comandos já aceitos no driver, em InputSequence. Sem retrodatação. O escudo manual admite agendamento para uma fronteira futura do combate, conforme §12.1. Pausa/retirada impedem impactos do avanço interrompido. Manual elegível altera status antes dos impactos de T.
 2. Travas/cancelamentos por morte, retirada, geração inválida; um resultado terminal por ação.
 3. Integrar movimento até T e reconciliar ocupação. Comandos não leem posição velha: consultas espaciais avaliam o segmento em T, mesmo antes da materialização dessa etapa.
 4. Expirar status (`T>=ExpiresAt`) e executar auto de escudo elegível.
-5. Liberações devidas.
-6. Impactos devidos, em ordem Guarda→DPS→suporte→spawn hostil→ActionId. Após **cada** impacto, aplicar HP/morte, cancelar dependentes e detectar fim imediato de encontro. Último inimigo morto encerra antes de cura/ataque ainda devidos em T.
+5. Liberações devidas que antecedem o impacto no perfil da ação.
+6. Impactos devidos, em ordem Guarda→DPS→suporte→spawn hostil→ActionId. Em tiros instantâneos, publicar a liberação imediatamente antes do impacto da ação ainda pendente. Após **cada** impacto, aplicar HP/morte, cancelar dependentes e detectar fim imediato de encontro. Último inimigo morto encerra antes de cura/ataque ainda devidos em T.
 7. Fins de recuperação; novas decisões/inícios elegíveis. Decisões novas não retroagem para vencer um impacto já devido.
 
 Eventos de tempo zero não podem se reagendar infinitamente: cada ação resolve/cancela uma vez; cada decisão tem chave de fronteira/causa consumida; próximo prazo é estritamente futuro ou esgota uma chave pendente. Não executar rajada de ataques atrasados.
@@ -410,7 +410,7 @@ Sequência sugerida dentro de C3: importar contratos/fixtures → geometria+nave
 
 - `AdvanceDetailed` recebe segundos e acumula a fração de microssegundo. `AdvanceMicroseconds` usa o relógio inteiro. `ReadView().Spatial` expõe poses racionais XZ, geração, ações, reservas de escudo, Hold e relógio de continuidade. Resultados tipados acompanham o envelope `ExpeditionEvent.Spatial`. A identidade de evento usa sessão, tentativa e ID de evento. Entidade e ação têm escopo de encontro.
 - Cada trecho de marcha compartilha o navegador contínuo e termina na reunião de sua etapa. O combate usa as mesmas consultas de geometria, primeiro contato e giro. Um ator pode plantar a pose racional do seu segmento ao iniciar a primária. Cada etapa usa seus dois spawns e perfis C2. O Capataz da quinta etapa tem agenda própria de pesados.
-- O driver serializa `TryActivateShield(ShieldCommand)` com os avanços. A operação aceita informa ativação, expiração e recarga no recibo. Um comando aceito em uma fronteira ainda pendente precede a resolução dessa fronteira. O domínio não retrodata comandos.
+- O driver serializa `TryActivateShield(ShieldCommand)` com os avanços. O quarto argumento opcional do envelope, `atUs`, agenda para um microssegundo futuro do combate em curso e devolve `Queued`. O checkpoint preserva os comandos pendentes e a ordem de admissão nos empates. Na fronteira, o domínio processa o manual antes do automático e dos impactos. `AdvanceResult.ShieldResults` devolve os resultados confirmados e o recibo informa ativação, expiração e recarga. Uma fronteira já alcançada rejeita novos agendamentos com `BoundaryPassed`. O encerramento do combate descarta os agendamentos restantes.
 - `ContinuationCommand` confirma o resultado publicado por ID e cursor e controla a repetição. Depois do aceite, novos deltas acionam a contagem de 4 s se a continuação estiver autorizada. Uma tentativa nova consome apenas o delta até a sua barreira. `ResumeNavigation` pede nova busca em Hold técnico.
 
 Os oráculos em `tests/Aetherforge.Checks/ExpeditionSpatial*Checks.cs` exercitam T01–T16, N06/N08, C01, as cinco etapas da equipe preparada e a continuidade transacional. As sondas exatas dirigem posições e ações para reproduzir empates, perda de visão e fronteiras de recarga.

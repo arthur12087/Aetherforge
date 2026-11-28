@@ -164,8 +164,8 @@ internal static partial class ExpeditionSpatialChecks
         death.Sim.Enemies[0].Health = 3;
         var kill = death.Commit(0, 3, ExpeditionActionProfile.Guard, 8, T);
         var tie = death.Commit(3, 0, ExpeditionActionProfile.Rat, 17, T);
-        death.Until(T + 200000);
-        var pending = death.Commit(1, 3, ExpeditionActionProfile.Gunner, 18, T + 200000);
+        death.Until(T + 120000);
+        var pending = death.Commit(1, 3, ExpeditionActionProfile.Gunner, 18, T + 120000);
         death.Until(T + 320000);
         Check(death.Resolve(kill).IsLethal && death.Sim.Enemies[1].Health == 90 && death.Sim.Party[0].Health == 180 &&
               Cancelled(death.Sim, pending, "TargetDead") && Cancelled(death.Sim, tie, "SourceDead") &&
@@ -181,7 +181,21 @@ internal static partial class ExpeditionSpatialChecks
 
     private static bool Cancelled(ExpeditionSimulation sim, ExpeditionSpatialAction action, string reason) =>
         sim.Events.Count(e => e.Kind == "ActionCancelled" && e.Spatial?.Action == action && e.Spatial.Reason == reason) == 1 &&
-        sim.Events.All(e => e.Kind != "ActionResolved" || e.Spatial?.Action != action);
+        sim.Events.All(e => e.Kind is not ("ActionResolved" or "ActionReleased") || e.Spatial?.Action != action);
+
+    private static void CheckRangedSourceDiesAtImpact(ExpeditionSnapshot fifth)
+    {
+        const long now = 100000000;
+        var fight = ForemanFight(fifth, now);
+        fight.Put(4, 55, 12.5m);
+        fight.Sim.Enemies[1].Health = 1;
+        var guard = fight.Commit(0, 4, ExpeditionActionProfile.Guard, 16, now);
+        fight.Until(now + 60000);
+        var shot = fight.Commit(4, 0, ExpeditionActionProfile.Drone, 19, now + 60000);
+        fight.Until(guard.ImpactAtUs);
+        Check(guard.ImpactAtUs == shot.ReleasedAtUs && fight.Resolve(guard).IsLethal && Cancelled(fight.Sim, shot, "SourceDead"),
+              "T07/T08 ranged source killed at the exact impact boundary emits only cancellation.");
+    }
 
     private static void CheckCures(ExpeditionSnapshot first)
     {

@@ -22,32 +22,13 @@ internal static partial class ExpeditionSpatialChecks
                 "T13 semi-open coverage and no extra floor after shield.");
         }
 
+        CheckPublicShieldBoundary(fifth);
+        CheckHeavyForecast(fifth);
         const long bossStart = 100000000;
-        var manual = ForemanFight(fifth, bossStart);
-        var initial = manual.Sim.TryActivateShield(Shield(manual.Sim));
-        Check(initial.Outcome == CommandOutcome.Applied, "T14 seed manual cooldown.");
-        long ready = initial.Original!.Shield!.ReadyAtUs;
-        manual.At(ready - 900000);
-        var together = manual.Commit(3, 0, ExpeditionActionProfile.ForemanHeavy, 31f * 1.8f, ready - 900000);
-        manual.At(ready);
-        var command = Shield(manual.Sim);
-        var applied = manual.Sim.TryActivateShield(command);
-        var restored = ExpeditionSimulation.RestoreValidated(manual.Sim.CaptureCheckpoint());
-        Check(applied.Outcome == CommandOutcome.Applied && applied.Original!.Shield!.ActivatedAtUs == ready &&
-              restored.TryActivateShield(command).Outcome == CommandOutcome.Replay, "T14 same-time manual receipt survives restore.");
-        manual.Until(ready + 1);
-        var result = manual.Resolve(together);
-        float mitigation = Math.Max(1f, 31f * 1.8f - manual.Sim.Party[0].Defense) * .35f;
-        Check(View(manual.Sim).Shield.ActivationSequence == 2 && View(manual.Sim).Shield.Origin == TrialShieldOrigin.Manual &&
-              result.HealthAfter == result.HealthBefore - mitigation && result.RawAmount == 31f * 1.8f,
-            "T14 manual wins the tie; float heavy mitigation uses committed power.");
-        var resumed = restored.AdvanceMicroseconds(1);
-        Check(resumed.Events.Select(EventKey).SequenceEqual(manual.Sim.Events.Where(e =>
-              e.Kind == "ActionResolved" && e.Spatial?.Action == together).Select(EventKey)), "C01 restored shield protects the same impact.");
-
         foreach (long gap in new[] { 12000000L, 12500000L, 15000000L })
         {
             var exact = ForemanFight(fifth, bossStart);
+            float mitigation = Math.Max(1f, 31f * 1.8f - exact.Sim.Party[0].Defense) * .35f;
             for (int iteration = 0; iteration < 2; iteration++)
             {
                 long start = bossStart + iteration * gap;
@@ -93,6 +74,106 @@ internal static partial class ExpeditionSpatialChecks
                       : status.ActivationSequence == 1 && status.ReservedForHeavy),
                 $"T16 reserve with ordered cure, power={power}, offset={offset}.");
         }
+    }
+
+    private static void CheckPublicShieldBoundary(ExpeditionSnapshot fifth)
+    {
+        // Keep the natural foreman encounter running long enough to observe a
+        // real impact after the first cooldown. All clock and action inputs
+        // below enter through the public aggregate.
+        var sim = ExpeditionSimulation.RestoreValidated(fifth);
+        sim.Party[1].Health = sim.Party[2].Health = 0;
+        var reference = ExpeditionSimulation.RestoreValidated(sim.CaptureCheckpoint());
+        long combatAt = View(sim).SimulationUs;
+        var announced = reference.AdvanceMicroseconds(17500000).Events
+            .Where(e => e.Kind == "ActionResolved" && e.Target == 0 && e.Spatial?.Reason == "Applied" &&
+                        e.Spatial.AtUs > combatAt + TrialEncounter.ShieldCooldownUs)
+            .GroupBy(e => e.Spatial!.AtUs).First(group => group.Count() == 1).Single().Spatial!;
+        long ready = announced.AtUs;
+        sim.AdvanceMicroseconds(ready - TrialEncounter.ShieldCooldownUs - combatAt);
+        var seed = sim.TryActivateShield(Shield(sim));
+        Check(seed.Outcome == CommandOutcome.Applied && seed.Original!.Shield!.ReadyAtUs == ready, "T14 public cooldown seed.");
+        sim.AdvanceMicroseconds(ready - View(sim).SimulationUs - 1);
+        Check(View(sim).SimulationUs == ready - 1 && View(sim).Actors.Any(a => !a.ActionSettled &&
+              a.Action?.Target == 0 && a.Action.ImpactAtUs == ready),
+              "T14 a real guard impact is pending one microsecond before readiness.");
+        float damage = Math.Max(1f, announced.RawAmount - sim.Party[0].Defense);
+        sim.Party[0].Health = damage * .5f;
+        Check(sim.TryActivateShield(Shield(sim)).Code == ExpeditionCode.Cooldown, "T14 immediate command one microsecond early is rejected.");
+        var auto = ExpeditionSimulation.RestoreValidated(sim.CaptureCheckpoint());
+        auto.AdvanceMicroseconds(1);
+        Check(View(auto).Shield.Origin is TrialShieldOrigin.AutoHeavy or TrialShieldOrigin.AutoEmergency &&
+              View(auto).Shield.ActivatedAtUs == ready, "T14 control would activate the shield automatically at the same boundary.");
+
+        var scheduled = new ShieldCommand(Id(), sim.SessionId, sim.AttemptId, ready);
+        var later = new ShieldCommand(Id(), sim.SessionId, sim.AttemptId, ready);
+        var admissionSink = new RejectCheckpoint { ShouldReject = candidate => candidate.View.Spatial!.PendingShieldCommands.Count > 0 };
+        var admissionRollback = ExpeditionSimulation.RestoreValidated(sim.CaptureCheckpoint(), admissionSink);
+        Check(admissionRollback.TryActivateShield(scheduled).Code == ExpeditionCode.CheckpointFailed &&
+              View(admissionRollback).PendingShieldCommands.Count == 0 &&
+              admissionRollback.CaptureCheckpoint().Operations.All(receipt => receipt.Command.OperationId != scheduled.OperationId),
+              "T14 failed admission leaves neither a pending command nor a receipt.");
+        Check(sim.TryActivateShield(scheduled).Outcome == CommandOutcome.Queued &&
+              sim.TryActivateShield(later).Outcome == CommandOutcome.Queued, "T14 public scheduling while on cooldown.");
+        long revision = sim.StateRevision;
+        Check(sim.TryActivateShield(scheduled).Outcome == CommandOutcome.Queued && sim.StateRevision == revision &&
+              sim.TryActivateShield(new ShieldCommand(scheduled.OperationId, sim.SessionId, sim.AttemptId, ready + 1)).Code ==
+                  ExpeditionCode.OperationConflict,
+              "T14 pending admission is idempotent and binds the timestamp.");
+        sim.Paused = true;
+        var pending = sim.CaptureCheckpoint();
+        var retired = ExpeditionSimulation.RestoreValidated(pending);
+        retired.Retreat();
+        Check(View(retired).PendingShieldCommands.Count == 0, "T14 pending commands belong to the active encounter.");
+        var sink = new RejectCheckpoint { ShouldReject = candidate => candidate.View.Spatial!.Shield.ActivationSequence == 2 };
+        var restored = ExpeditionSimulation.RestoreValidated(pending, sink);
+        Check(restored.AdvanceMicroseconds(1).StopReason == AdvanceStopReason.Paused &&
+              View(restored).PendingShieldCommands.Select(c => c.OperationId).SequenceEqual(new[] { scheduled.OperationId, later.OperationId }),
+              "T14 checkpoint preserves the pending order during pause.");
+        restored.Paused = false;
+        var rejected = restored.AdvanceMicroseconds(1);
+        Check(rejected.StopReason == AdvanceStopReason.CheckpointFailed && rejected.Consumed == 0 &&
+              rejected.ShieldResults.Count == 0 && rejected.Events.Count == 0 &&
+              View(restored).PendingShieldCommands.Count == 2 && View(restored).SimulationUs == ready - 1 &&
+              restored.Party[0].Health == sim.Party[0].Health,
+              "T14 checkpoint rejection rolls back the shield, receipt and same-time impact together.");
+        sink.ShouldReject = _ => false;
+        var committed = restored.AdvanceDetailed(.000001);
+        var shield = committed.ShieldResults[0].Original?.Shield;
+        var impact = committed.Events.Single(e => e.Kind == "ActionResolved" && e.Target == 0).Spatial!;
+        Check(committed.ShieldResults.Select(r => r.Code).SequenceEqual(new[] { ExpeditionCode.Applied, ExpeditionCode.Cooldown }) &&
+              shield?.ActivatedAtUs == ready && shield.ActivationSequence == 2 && shield.Origin == TrialShieldOrigin.Manual &&
+              committed.Events.First(e => e.Kind is "ShieldActivated" or "ActionResolved").Kind == "ShieldActivated" &&
+              impact.AtUs == ready && impact.HealthAfter == impact.HealthBefore - damage * .35f,
+              "T14 first manual command wins before auto and impact at ReadyAt.");
+        var replay = restored.TryActivateShield(scheduled);
+        Check(replay.Outcome == CommandOutcome.Replay && replay.Original == committed.ShieldResults[0].Original &&
+              restored.TryActivateShield(later).Code == ExpeditionCode.BoundaryPassed &&
+              View(restored).PendingShieldCommands.Count == 0 && pending.View.Spatial!.PendingShieldCommands.Count == 2,
+              "T14 replay preserves the receipt, rejects retroactive scheduling and leaves detached checkpoint intact.");
+        Console.WriteLine($"T14 public: ReadyAt=ImpactAt={ready}us, Manual seq={shield!.ActivationSequence}, guard HP {impact.HealthBefore:R}->{impact.HealthAfter:R}.");
+    }
+
+    private static void CheckHeavyForecast(ExpeditionSnapshot fifth)
+    {
+        var fight = ForemanFight(fifth, 105000000);
+        Check(fight.Sim.TryActivateShield(Shield(fight.Sim)).Outcome == CommandOutcome.Applied, "T16 seed shield for an overdue heavy.");
+        fight.HeavyDue(106000000);
+        fight.Until(108500000);
+        var status = View(fight.Sim).Shield;
+        Check(status.EarliestHeavyImpactUs == 109400000 && status.AtRisk, "T16 overdue heavy cannot forecast an impact in the past.");
+
+        var covered = ForemanFight(fifth, 105000000);
+        covered.Sim.TryActivateShield(Shield(covered.Sim));
+        covered.Commit(3, 0, ExpeditionActionProfile.ForemanHeavy, 31f * 1.8f, covered.Now);
+        covered.HeavyDue(106000000);
+        var forecast = View(covered.Sim).Shield;
+        Check(forecast.EarliestHeavyImpactUs == 108400000 && !forecast.AtRisk,
+            "T16 a covered announcement projects the next slot using both cooldown and recovery.");
+        covered.HeavyDue(109000000);
+        forecast = View(covered.Sim).Shield;
+        Check(forecast.EarliestHeavyImpactUs == 109900000 && forecast.AtRisk,
+            "T16 a covered announcement does not hide the next uncovered heavy.");
     }
 
     private static Fight ForemanFight(ExpeditionSnapshot fifth, long clock)
