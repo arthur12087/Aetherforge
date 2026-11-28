@@ -174,6 +174,8 @@ public partial class NavigationTrial
                 };
                 return $"{TrialAllyVisual.Roles[id]} {combat.Hp(id)} HP · {value.Pose.Clip}{phase}{post} · LOD{value.Lod}";
             }));
+        if (combat.Hold == "NavigationBlocked")
+            _indicator.Text += " · Enter tenta liberar os postos";
         if (combat.LastImpact is TrialImpact result)
             _indicator.Text += $" · {result.Kind} {result.After-result.Before:+0;-0;0} HP";
     }

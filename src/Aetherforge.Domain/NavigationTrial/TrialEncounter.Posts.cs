@@ -8,6 +8,7 @@ namespace Aetherforge.Domain.NavigationTrial
     public sealed partial class TrialEncounter
     {
         private const long DecisionUs = 100000, CommitmentUs = 600000, PriorityCost = 1000000000000;
+        private const long NoPathRecoveryUs = 1000000, NoPathHoldUs = 8000000;
         private static readonly long[][] Rings =
         {
             new[]{1250000L}, new[]{4000000L,3500000,4500000}, new[]{3500000L,3000000,4000000},
@@ -40,7 +41,9 @@ namespace Aetherforge.Domain.NavigationTrial
             internal TrialPoint Objective, Origin;
             internal int Focus = -1;
             internal long Key, Since, Until;
+            internal long NoPathSince = -1, NoPathDeadline;
             internal string Status = "Unassigned";
+            internal string SearchInputs = "";
             internal TrialSearch? Search;
             internal List<TrialPoint>? Path;
             internal PostIntent Copy()
@@ -50,6 +53,7 @@ namespace Aetherforge.Domain.NavigationTrial
                 return copy;
             }
             public override string ToString() => $"{Key}:{Focus}:{Objective}:{Origin}:{Goal}:{Since}:{Until}:{Status}:" +
+                $"{NoPathSince}:{NoPathDeadline}:{SearchInputs}:" +
                 $"{Search?.Fingerprint}:{(Path == null ? "" : string.Join(";", Path))}";
         }
 
@@ -69,9 +73,24 @@ namespace Aetherforge.Domain.NavigationTrial
                 bool invalid = intent.Status == "Reserved" && Reject(id, intent.Goal!.Value, focus) != null;
                 var actor = _movement.Actors[id];
                 bool blocked = actor.BlockedUs >= 1000000;
-                if ((intent.Key == 0 || intent.Status == "Stale" || changed || invalid || blocked || (displaced && TimeUs >= intent.Until)) &&
-                    !_intents.Take(id).Where((post, slot) => _hp[slot] > 0).Any(post => post.Status == "PathPending"))
-                    RequestPost(id, focus, center, changed ? "Focus" : invalid ? "InvalidPost" : blocked ? "Blocked" : displaced ? "Displaced" : "Initial", blocked);
+                // The displacement threshold protects a reservation. A failed
+                // query can be retried when its inputs change by any amount.
+                long recoveryAt = intent.NoPathSince + NoPathRecoveryUs;
+                bool noPath = intent.Status == "NoPath";
+                bool recover = noPath && intent.Since < recoveryAt && TimeUs >= recoveryAt && recoveryAt < intent.NoPathDeadline;
+                bool recheck = noPath && intent.SearchInputs != PostSearchInputs(id);
+                bool relocate = !noPath && displaced && TimeUs >= intent.Until;
+                // A first assignment waits for the earlier role's recovery
+                // window. Existing posts keep their commitment and movement.
+                if ((intent.Key == 0 || intent.Status == "Stale" || changed || invalid || blocked || relocate || recover || recheck) &&
+                    !_intents.Take(id).Where((post, slot) => _hp[slot] > 0).Any(post =>
+                        post.Status == "PathPending" ||
+                        intent.Key == 0 && post.Status == "NoPath" && TimeUs < post.NoPathSince + NoPathRecoveryUs))
+                {
+                    string reason = changed ? "Focus" : invalid ? "InvalidPost" : blocked ? "Blocked" :
+                        recover ? "NoPathRecovery" : recheck ? "NoPathInputsChanged" : relocate ? "Displaced" : "Initial";
+                    RequestPost(id, focus, center, reason, blocked);
+                }
                 PublishPost(id);
             }
 
@@ -98,7 +117,35 @@ namespace Aetherforge.Domain.NavigationTrial
                 }
                 _onPost[id] = _hp[id] > 0 && intent.Status == "Reserved" && _movement.Actors[id].Arrived;
             }
+            if (Hold.Length > 0) return;
+            for (int id = 0; id < Sentry; id++)
+            {
+                var intent = _intents[id];
+                if (_hp[id] == 0 || intent.Status != "NoPath" || TimeUs < intent.NoPathDeadline) continue;
+                Hold = "NavigationBlocked";
+                Trace(id, $"{Hold} NoPath since={intent.NoPathSince} target={intent.Focus} objective={intent.Objective}");
+                break;
+            }
         }
+
+        public bool ResumePostRecovery()
+        {
+            if (Paused || Hold != "NavigationBlocked") return false;
+            for (int id = 0; id < Sentry; id++)
+            {
+                var intent = _intents[id];
+                if (_hp[id] == 0 || intent.Status != "NoPath") continue;
+                intent.NoPathSince = TimeUs;
+                intent.NoPathDeadline = TimeUs + NoPathRecoveryUs;
+                intent.SearchInputs = "";
+                Trace(id, "ResumeNoPath");
+            }
+            Hold = "";
+            return true;
+        }
+
+        private string PostSearchInputs(int id) => string.Join("|", Enumerable.Range(0, Sentry + 1).Select(slot =>
+            _hp[slot] == 0 ? "-" : $"{Position(slot)}:{(slot < Sentry && slot != id ? _intents[slot].Goal : null)}"));
 
         private void RequestPost(int id, int focus, TrialPoint center, string reason, bool blocked)
         {
@@ -107,6 +154,7 @@ namespace Aetherforge.Domain.NavigationTrial
             _movement.Actors[id].BlockedUs = 0;
             intent.Focus = focus; intent.Objective = center; intent.Key++; intent.Since = TimeUs;
             intent.Until = TimeUs + CommitmentUs; intent.Goal = null; intent.Path = null; intent.Search = null;
+            intent.SearchInputs = PostSearchInputs(id);
 
             var ordered = CandidatePosts(id, focus, center);
             var rejects = new SortedDictionary<string, int>();
@@ -177,6 +225,7 @@ namespace Aetherforge.Domain.NavigationTrial
             }
             _movement.PublishPostPath(id, intent.Path);
             intent.Path = null; intent.Status = "Reserved"; intent.Until = TimeUs + CommitmentUs;
+            intent.NoPathSince = -1; intent.NoPathDeadline = 0; intent.SearchInputs = "";
             Trace(id, $"Reserve {goal} until={intent.Until}");
             if (id == 2)
             {
@@ -189,6 +238,11 @@ namespace Aetherforge.Domain.NavigationTrial
         {
             var intent = _intents[id];
             intent.Status = "NoPath"; intent.Goal = null; intent.Path = null; intent.Search = null;
+            if (intent.NoPathSince < 0)
+            {
+                intent.NoPathSince = TimeUs;
+                intent.NoPathDeadline = TimeUs + NoPathHoldUs;
+            }
             Trace(id, "NoPath");
         }
 

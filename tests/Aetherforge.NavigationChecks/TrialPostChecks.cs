@@ -71,6 +71,7 @@ internal static class TrialPostChecks
         check(turn.Action(1)?.StartUs == startsAt &&
               turn.PostTrace.Any(e => e.StartsWith($"{startsAt}:1:Start Ranged") && e.Contains("error=15000")),
               "First shot begins at the confirmed alignment boundary");
+        var noPathRecovery = CheckNoPathRecovery(march, check);
         object? directed = null;
         if (march.Branch == TrialBranch.North)
         {
@@ -95,6 +96,7 @@ internal static class TrialPostChecks
             checkpoints,
             firstShotStartsUs = startsAt,
             contacts,
+            noPathRecovery,
             directed,
             advanceMs = new { count = frames.Count, p95 = frames[(int)(.95 * frames.Count)], peak = frames.Last() }
         };
@@ -172,21 +174,90 @@ internal static class TrialPostChecks
         replay.Advance(808889);
         check(replay.PeakPostExpansions > 0 && replay.Fingerprint == whole.Fingerprint &&
               replay.PostStatus(0) == "Reserved", "Restored frontier spends budget and publishes the same post");
-        var impossible = new TrialEncounter(march);
-        check(impossible.ObserveSentry(TrialPoint.M(60, 24)), "Distant sentry on valid floor");
-        var guard = impossible.Position(0);
-        impossible.Advance(2100000);
-        check(impossible.Hold == "" && impossible.PostStatus(0) == "NoPath" &&
-              impossible.Position(0).Equals(guard) && impossible.Impacts.Count == 0,
-              "NoPath diagnosis holds the guard without consuming a cooldown or fabricating an impact");
         return new
         {
             pending.Hold,
             holdAtUs = pending.TimeUs,
             replay.PeakPostExpansions,
             replay.TotalPostExpansions,
-            replay.PostTrace,
-            noPath = impossible.PostTrace
+            replay.PostTrace
+        };
+    }
+
+    private static object CheckNoPathRecovery(TrialSimulation march, Action<bool, string> check)
+    {
+        var closed = TrialPoint.M(58.25m, 14);
+        var reopened = TrialPoint.M(57.76m, 14);
+        var sample = new TrialEncounter(march);
+        var control = new TrialEncounter(march);
+        check(sample.ObserveSentry(closed) && control.ObserveSentry(reopened), "Both sentry poses are valid");
+        sample.Advance(1);
+        control.Advance(1);
+        check(sample.PostStatus(0) == "NoPath" && control.PostStatus(0) == "Reserved", "Establish NoPath and the viable control");
+        long failedRequest = sample.PostRequest(0);
+        check(sample.ObserveSentry(reopened), "The same sentry moves 0.49 m after NoPath");
+        var continuous = sample.Checkpoint();
+        var budgeted = sample.Checkpoint();
+        sample.Advance(99998);
+        check(sample.PostRequest(0) == failedRequest, "NoPath waits for the next planning round");
+        sample = PauseRestore(sample, check);
+        sample.Advance(1);
+        check(sample.PostRequest(0) == failedRequest + 1 && sample.PostStatus(0) == "Reserved" &&
+              sample.Post(0).Equals(control.Post(0)) &&
+              sample.PostTrace.Any(e => e.StartsWith("100000:0:Request 2 NoPathInputsChanged")),
+              "Reopened geometry reserves the same post as the control on the first planning round");
+        sample.Advance(17011);
+        sample.Advance(2082990);
+        continuous.Advance(2200000);
+        check(sample.Fingerprint == continuous.Fingerprint && sample.PostStatus(0) == "Reserved" &&
+              sample.Hold == "", $"A reopened post survives partition and restore: {string.Join(" | ", sample.PostTrace)}");
+        sample.Advance(1000000);
+        check(sample.Position(0).SamePosition(new TrialRational(control.Post(0))) &&
+              sample.Impacts.Any(i => i.Source == 0 && i.After < i.Before),
+              "The guard reaches the reopened post and attacks from it");
+
+        budgeted.PostBudget = 0;
+        budgeted.Advance(99999);
+        check(budgeted.PostStatus(0) == "PathPending" && budgeted.TotalPostExpansions == 0 && budgeted.Hold == "",
+              "A reopened search with no expansion budget stays Pending");
+        budgeted = PauseRestore(budgeted, check);
+        budgeted.PostBudget = 512;
+        budgeted.Advance(2000000);
+        check(budgeted.PostStatus(0) == "Reserved" && budgeted.PeakPostExpansions is > 0 and <= 512,
+              "The restored retry shares the ordinary expansion budget");
+
+        var impossible = new TrialEncounter(march);
+        var start = impossible.Position(0);
+        check(impossible.ObserveSentry(TrialPoint.M(60, 24)), "Persistent NoPath fixture has valid floor");
+        impossible.Advance(7999999);
+        check(impossible.Hold == "" && impossible.PostStatus(0) == "NoPath" && impossible.PostRequest(0) == 2 &&
+              impossible.PostTrace.Any(e => e.StartsWith("1000000:0:Request 2 NoPathRecovery")),
+              "One recovery search revisits unchanged geometry before the eight-second deadline");
+        impossible = PauseRestore(impossible, check);
+        impossible.Advance(1);
+        check(impossible.Hold == "NavigationBlocked" && impossible.TimeUs == 8000000 &&
+              impossible.Position(0).SamePosition(start) && impossible.Impacts.Count == 0 &&
+              !impossible.Won && !impossible.Lost, "Persistent NoPath holds without moving, applying HP or deciding the encounter");
+        var held = impossible.Fingerprint;
+        impossible = TrialEncounter.Restore(impossible.Checkpoint());
+        impossible.Advance(9000000);
+        check(impossible.Fingerprint == held && impossible.ResumePostRecovery(), "Restore keeps the Hold until an explicit retry");
+        impossible.Advance(1000000);
+        check(impossible.Hold == "NavigationBlocked" && impossible.TimeUs == 9000000 && impossible.PostRequest(0) == 3,
+              "Unchanged geometry returns to Hold one second after retry");
+        check(impossible.ObserveSentry(reopened) && impossible.ResumePostRecovery(), "Retry accepts newly feasible geometry");
+        impossible.Advance(100000);
+        check(impossible.Hold == "" && impossible.PostStatus(0) == "Reserved" && impossible.Post(0).Equals(control.Post(0)),
+              "Retry reserves the recovered post without resetting the encounter");
+
+        return new
+        {
+            controlPost = control.Post(0).ToString(),
+            reopenedPost = sample.Post(0).ToString(),
+            reopening = sample.PostTrace,
+            budgeted.PeakPostExpansions,
+            budgeted.TotalPostExpansions,
+            persistent = impossible.PostTrace
         };
     }
 

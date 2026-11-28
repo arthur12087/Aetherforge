@@ -135,7 +135,11 @@ public partial class NavigationTrial : Node
         if(k.Keycode==Key.F&&!_model.Paused)_encounter?.TryShield();
         if(k.Keycode==Key.T)
             foreach(int id in _model.Reservations) _model.RequestNorthReturn(id);
-        if(k.Keycode==Key.Enter&&!_model.Paused)_model.Resume();
+        if(k.Keycode==Key.Enter&&!_model.Paused)
+        {
+            if(_encounter is { } encounter)encounter.ResumePostRecovery();
+            else _model.Resume();
+        }
     }
     public override void _Process(double delta)
     {
