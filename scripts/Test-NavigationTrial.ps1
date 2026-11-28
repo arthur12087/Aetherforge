@@ -1,7 +1,8 @@
-param([switch]$Screenshots,[switch]$South,[switch]$Compact,[switch]$SkipChecks,[switch]$SkipBuild,[switch]$Interpolated,[string]$OutputDirectory='artifacts/navigation/render',[switch]$North,[switch]$Allies,[switch]$Lethal,[switch]$Primitives,[switch]$ClipFrames,[switch]$NorthReturn)
+param([switch]$Screenshots,[switch]$South,[switch]$Compact,[switch]$SkipChecks,[switch]$SkipBuild,[switch]$Interpolated,[string]$OutputDirectory='artifacts/navigation/render',[switch]$North,[switch]$Allies,[switch]$Lethal,[switch]$Primitives,[switch]$ClipFrames,[switch]$NorthReturn,[switch]$ImpactRegression)
 $ErrorActionPreference='Stop'
 if($North -and $South){throw 'Choose one explicit branch'}
 if(($Lethal -and !$Allies) -or ($Allies -and $Primitives)){throw 'Select a compatible trial mode'}
+if($ImpactRegression -and (!$Allies -or $Lethal)){throw 'The historical impact fixture requires nonlethal allies mode'}
 if($ClipFrames -and (!$Allies -or !$Screenshots -or !$Interpolated)){throw 'Clip frames require an interpolated graphical ally smoke'}
 if($NorthReturn -and ($South -or $Allies)){throw 'North return requires the isolated North navigation journey'}
 . (Join-Path $PSScriptRoot 'Environment.ps1')
@@ -34,6 +35,7 @@ if($North){$arguments+='--north'}
 if($Compact){$arguments+='--compact'}
 if($Interpolated){$arguments+='--interpolated'}
 if($Allies){$arguments+='--ally-check'}
+if($ImpactRegression){$arguments+='--ally-impact-regression'}
 if($Lethal){$arguments+='--ally-lethal'}
 if($Primitives){$arguments+='--trial-primitives'}
 if($ClipFrames){$arguments+='--ally-clip-frames'}

@@ -44,6 +44,7 @@ public partial class NavigationTrial : Node
             _allyCheck=args.Contains("--ally-check");
             _northReturnCheck=args.Contains("--trial-north-return");
             _lethalSentry=args.Contains("--ally-lethal");
+            _impactRegression=args.Contains("--ally-impact-regression");
             _clipFrames=args.Contains("--ally-clip-frames");
             UsePrimitiveActors|=args.Contains("--trial-primitives");
             foreach(string a in args)if(a.StartsWith("--evidence="))_output=a.Substring(11);
@@ -166,12 +167,8 @@ public partial class NavigationTrial : Node
                 $"{string.Join(" / ",_model.Actors.Select(a=>a.State))}  reserva=[{string.Join(',',_model.Reservations)}]  Espaço pausa · C/R checkpoint · Tab N/S";
             if(_model.NorthReturnStage!=TrialNorthReturnStage.None)
                 _status.Text+=$" · N: {_model.NorthReturnStage}";
-            _indicator.Text=$"viewport {_viewport.Size.X}×{_viewport.Size.Y} · extensão {_rig.Extent:0.00}m · "+
-                (_rig.ObjectiveOffscreen?$"Objetivo fora do quadro: {_rig.ObjectiveDirection} · {_model.Actors[0].Goal}":"Objetivo enquadrado")+
-                (_rig.OffscreenAllies.Length>0?$" · Placa fora: {string.Join(',',_rig.OffscreenAllies)}":"");
+            UpdateIndicator();
             if(!UsePrimitiveActors)UpdateAllyOverlay();
-            if(_model.Hold.Length>0)_indicator.Text+=" · Enter retoma";
-            else if(_model.Reservations.Count>0&&_model.NorthReturnStage==TrialNorthReturnStage.None)_indicator.Text+=" · T retorna pelo N";
             if(_automated&&!_captureBusy&&!_checking&&!_finishing)
             {
                 string? label=null;
@@ -204,6 +201,15 @@ public partial class NavigationTrial : Node
             }
         }
         catch(Exception ex){Fail(ex);}
+    }
+    private void UpdateIndicator()
+    {
+        _indicator.Text=$"viewport {_viewport.Size.X}×{_viewport.Size.Y} · extensão {_rig.Extent:0.00}m · "+
+            (_rig.ObjectiveOffscreen?$"Objetivo fora do quadro: {_rig.ObjectiveDirection} · {_model.Actors[0].Goal}":"Objetivo enquadrado")+
+            (_rig.OffscreenAllies.Length>0?$" · Placa fora: {string.Join(',',_rig.OffscreenAllies)}":"");
+        if(!UsePrimitiveActors)AppendImpactIndicator();
+        if(_model.Hold.Length>0)_indicator.Text+=" · Enter retoma";
+        else if(_model.Reservations.Count>0&&_model.NorthReturnStage==TrialNorthReturnStage.None)_indicator.Text+=" · T retorna pelo N";
     }
     private void Fail(Exception ex)
     {

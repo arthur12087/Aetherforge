@@ -4,7 +4,7 @@ using System.Linq;
 
 namespace Aetherforge.Domain.NavigationTrial
 {
-    public enum TrialActionKind { Melee, Ranged, Infusion, SentryStrike }
+    public enum TrialActionKind { Melee, Ranged, Infusion, SentryStrike, AlchemistBasic }
 
     public readonly struct TrialAction
     {
@@ -13,6 +13,7 @@ namespace Aetherforge.Domain.NavigationTrial
         public int Target { get; }
         public long StartUs { get; }
         public long ImpactUs { get; }
+        public long? ReleasedUs => Kind == TrialActionKind.Ranged || Kind == TrialActionKind.AlchemistBasic ? ImpactUs : (long?)null;
         public long EndUs { get; }
         internal int Power { get; }
 
@@ -39,6 +40,7 @@ namespace Aetherforge.Domain.NavigationTrial
         public long AtUs { get; }
         public long StartUs { get; }
         public long DueUs { get; }
+        public long? ReleasedUs { get; }
         public long EndUs { get; }
         public int Before { get; }
         public int After { get; }
@@ -64,6 +66,7 @@ namespace Aetherforge.Domain.NavigationTrial
             AtUs = encounter.TimeUs;
             StartUs = action.StartUs;
             DueUs = action.ImpactUs;
+            ReleasedUs = cancelled ? null : action.ReleasedUs;
             EndUs = action.EndUs;
             Before = before;
             After = after;
@@ -87,6 +90,8 @@ namespace Aetherforge.Domain.NavigationTrial
     public sealed partial class TrialEncounter
     {
         public const int Sentry = 3;
+        private const int Alchemist = 2;
+        private readonly bool _impactRegression;
         private readonly int _sentryPower;
         private readonly int[] _maximum = { 100, 80, 80, 240 };
         private enum ActionResult { Pending, Resolved, Cancelled }
@@ -116,10 +121,18 @@ namespace Aetherforge.Domain.NavigationTrial
         public bool ShieldActive => ShieldAtUs >= 0 && TimeUs < ShieldAtUs + 4000000;
 
         public TrialEncounter(TrialSimulation navigation, bool lethalSentry = false, long generation = 1)
+            : this(navigation, lethalSentry, generation, false) { }
+
+        // Rules used by the accepted 91ac391 double-impact fixture.
+        public static TrialEncounter CreateImpactRegression(TrialSimulation navigation, bool lethalSentry = false, long generation = 1) =>
+            new TrialEncounter(navigation, lethalSentry, generation, true);
+
+        private TrialEncounter(TrialSimulation navigation, bool lethalSentry, long generation, bool impactRegression)
         {
             if (!navigation.Complete) throw new InvalidOperationException("The party must reach the encounter posts.");
             if (generation <= 0) throw new ArgumentOutOfRangeException(nameof(generation));
             Generation = generation;
+            _impactRegression = impactRegression;
             var guard = navigation.Actors[0].At().Rounded;
             _movement = TrialSimulation.PostMovement(navigation);
             _sentry = new TrialPoint(guard.X + 1450000, guard.Z);
@@ -167,9 +180,14 @@ namespace Aetherforge.Domain.NavigationTrial
                     }
                     else if (_terminalUs < 0 && Eligible(i))
                     {
-                        long start = Math.Max(_ready[i], TimeUs + TrialYaw.AlignInUs(_heading[i], _turnGoal[i], TrialYaw.MarchRate));
+                        long start = Math.Max(ReadyAt(i), TimeUs + TrialYaw.AlignInUs(_heading[i], _turnGoal[i], TrialYaw.MarchRate));
                         if (start > TimeUs) boundary = Math.Min(boundary, start);
                     }
+                }
+                if (!_impactRegression && _terminalUs < 0 && _hp[Alchemist] > 0 && !_actions[Alchemist].HasValue)
+                {
+                    if (_ready[Alchemist] > TimeUs) boundary = Math.Min(boundary, _ready[Alchemist]);
+                    if (_healSearchUntil > TimeUs) boundary = Math.Min(boundary, _healSearchUntil);
                 }
                 long next = Math.Min(horizon, boundary);
                 long dt = next - TimeUs;
@@ -194,11 +212,12 @@ namespace Aetherforge.Domain.NavigationTrial
                 int before = _hp[action.Target];
                 int after = before;
                 int prevented = 0;
-                string? failure = SpatialFailure(Position(i), Position(action.Target), Range(i));
+                string? failure = SpatialFailure(Position(i), Position(action.Target), Range(i, action.Target));
                 if (failure == null)
                 {
-                    int power = action.Target == 0 && action.Kind == TrialActionKind.SentryStrike && ShieldActive
-                        ? action.Power * 35 / 100 : action.Power;
+                    int power = action.Kind == TrialActionKind.AlchemistBasic ? Math.Max(1, action.Power - 4)
+                        : action.Target == 0 && action.Kind == TrialActionKind.SentryStrike && ShieldActive
+                            ? action.Power * 35 / 100 : action.Power;
                     prevented = action.Power - power;
                     after = action.Kind == TrialActionKind.Infusion
                         ? Math.Min(_maximum[action.Target], before + power) : Math.Max(0, before - power);
@@ -217,6 +236,7 @@ namespace Aetherforge.Domain.NavigationTrial
                 }
             }
             if (_terminalUs >= 0) return;
+            bool patientChanged = UpdateHealingPatient();
             if (_nextDecision == TimeUs)
             {
                 DecidePosts();
@@ -224,12 +244,13 @@ namespace Aetherforge.Domain.NavigationTrial
                 if (Hold.Length > 0) return;
                 for (int i = 0; i < _actions.Length; i++) Aim(i);
             }
+            else if (patientChanged) Aim(Alchemist);
 
             for (int i = 0; i < _actions.Length; i++)
             {
-                if (_actions[i].HasValue || _ready[i] > TimeUs || !Eligible(i)) continue;
+                if (_actions[i].HasValue || ReadyAt(i) > TimeUs || !Eligible(i)) continue;
                 int target = _aim[i];
-                if (SpatialFailure(Position(i), Position(target), Range(i)) != null) continue;
+                if (SpatialFailure(Position(i), Position(target), Range(i, target)) != null) continue;
                 int bearing = TrialYaw.Bearing(Position(i), Position(target), Heading(i));
                 if (TrialYaw.AlignInUs(_heading[i], bearing, TrialYaw.MarchRate) != 0) continue;
                 _turnGoal[i] = bearing;
@@ -237,7 +258,10 @@ namespace Aetherforge.Domain.NavigationTrial
                 {
                     case 0: Start(i, target, TrialActionKind.Melee, 240000, 540000, 1600000, 22); break;
                     case 1: Start(i, target, TrialActionKind.Ranged, 120000, 340000, 1250000, 26); break;
-                    case 2: Start(i, target, TrialActionKind.Infusion, 360000, 600000, 4000000, 42); break;
+                    case Alchemist:
+                        if (target == Sentry) Start(i, target, TrialActionKind.AlchemistBasic, 200000, 440000, 2400000, 6);
+                        else Start(i, target, TrialActionKind.Infusion, 360000, 600000, 4000000, 42);
+                        break;
                     case Sentry: Start(i, target, TrialActionKind.SentryStrike, 400000, 750000, 2400000, _sentryPower); break;
                 }
             }
@@ -274,19 +298,29 @@ namespace Aetherforge.Domain.NavigationTrial
         {
             _actions[actor] = new TrialAction(++_actionSequence, kind, target, TimeUs, windup, end, power);
             _settled[actor] = ActionResult.Pending;
-            _ready[actor] = TimeUs + cooldown;
+            if (kind == TrialActionKind.AlchemistBasic) _basicReady = TimeUs + cooldown;
+            else _ready[actor] = TimeUs + cooldown;
+            if (actor == Alchemist && kind == TrialActionKind.Infusion)
+            {
+                _healSearchUntil = -1;
+                _unreachablePatients = 0;
+            }
             Trace(actor, $"Start {kind} target={target} heading={Heading(actor)} error={TrialYaw.Error(_heading[actor], _turnGoal[actor])} at={Position(actor)} action={_actionSequence}");
+            if (actor == Alchemist && !_impactRegression)
+                Trace(actor, $"Cooldowns action={_actionSequence} basic={_basicReady} heal={_ready[Alchemist]}");
         }
 
         private bool Eligible(int actor) => _hp[actor] > 0 && _aim[actor] >= 0 && _hp[_aim[actor]] > 0 &&
-            (actor == Sentry || _onPost[actor] && (actor != 2 || Patient() == _aim[actor]));
+            (actor == Sentry || _onPost[actor] && (actor != Alchemist ||
+                (_impactRegression ? Patient() == _aim[actor] :
+                    _aim[actor] == SupportFocus && _intents[actor].Focus == SupportFocus)));
 
         private void Aim(int actor)
         {
             if (_hp[actor] == 0) return;
             int target = actor == Sentry ? Enumerable.Range(0, Sentry).Where(i => _hp[i] > 0 &&
-                SpatialFailure(Position(actor), Position(i), Range(actor)) == null).DefaultIfEmpty(-1).First()
-                : actor == 2 ? Patient() : Sentry;
+                SpatialFailure(Position(actor), Position(i), Range(actor, i)) == null).DefaultIfEmpty(-1).First()
+                : actor == Alchemist ? (_impactRegression ? Patient() : SupportFocus) : Sentry;
             _aim[actor] = target;
             var from = Position(actor);
             int focus = _actions[actor]?.Target ?? (target < 0 ? actor == Sentry ? 0 : Sentry : target);
@@ -299,12 +333,12 @@ namespace Aetherforge.Domain.NavigationTrial
             _turnGoal[actor] = TrialYaw.Bearing(from, to, Heading(actor));
         }
 
-        private int Patient()
+        private int Patient(int excluded = 0)
         {
             int target = -1;
             for (int i = 0; i < Sentry; i++)
             {
-                if (_hp[i] == 0) continue;
+                if (_hp[i] == 0 || (excluded & (1 << i)) != 0) continue;
                 if (_hp[i] * 100 <= _maximum[i] * 72 &&
                     (target < 0 || _hp[i] * _maximum[target] < _hp[target] * _maximum[i])) target = i;
             }
@@ -361,6 +395,7 @@ namespace Aetherforge.Domain.NavigationTrial
         }
 
         public string Fingerprint => $"{Generation}:{_actionSequence}:{TimeUs}:{ShieldAtUs}:{_terminalUs}:{_sentry}:{_nextDecision}:{_searchCursor}:{Hold}:{Paused}:{PostBudget}:" +
+            $"{_impactRegression}:{_basicReady}:{_healingPatient}:{_healSearchUntil}:{_unreachablePatients}:" +
             string.Join(",", _hp) + "|" + string.Join(",", _ready) + "|" + string.Join(",", _heading) + "|" + string.Join(",", _turnGoal) +
             "|" + string.Join(",", _aim) + "|" + string.Join(",", _onPost) + "|" + string.Join("|", _intents.Select(p => p.ToString())) +
             "|" + string.Join(";", _actions.Select((a, i) => a is TrialAction t

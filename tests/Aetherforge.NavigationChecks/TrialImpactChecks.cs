@@ -5,7 +5,7 @@ internal static class TrialImpactChecks
 {
     internal static object Run(TrialSimulation march, Action<bool, string> check)
     {
-        var encounter = new TrialEncounter(march, generation: 7);
+        var encounter = TrialEncounter.CreateImpactRegression(march, generation: 7);
         encounter.Advance(2600000);
         check(encounter.TryShield(), "Scripted shield accepted");
         encounter.Advance(1199999);
@@ -27,7 +27,7 @@ internal static class TrialImpactChecks
         check(after.Advance(1).Count == 0 && after.ResultCount == encounter.ResultCount,
             "Restore on the contact boundary does not settle the action twice");
 
-        var healTie = new TrialEncounter(march);
+        var healTie = TrialEncounter.CreateImpactRegression(march);
         FixtureField<long[]>(healTie, "_ready")[2] = 3440000;
         healTie.Advance(3799999);
         var presentation = new TrialImpactPresentation();
@@ -45,7 +45,7 @@ internal static class TrialImpactChecks
         presentation.Expire(healTie.TimeUs + TrialImpactPresentation.NumberUs);
         check(presentation.Active.Count == 0 && presentation.Hp(0) == 60, "Number expiration preserves confirmed HP");
 
-        var lethalTie = new TrialEncounter(march);
+        var lethalTie = TrialEncounter.CreateImpactRegression(march);
         var ready = FixtureField<long[]>(lethalTie, "_ready");
         ready[0] = 1160000;
         ready[1] = 1280000;
@@ -67,7 +67,7 @@ internal static class TrialImpactChecks
         check(tieReplay.Advance(1000000).SequenceEqual(lethal) &&
               lethalTie.Advance(1000000).Count == 0, "Lethal tie is atomic through restore and later advances");
 
-        var interrupted = new TrialEncounter(march, lethalSentry: true);
+        var interrupted = TrialEncounter.CreateImpactRegression(march, lethalSentry: true);
         FixtureField<long[]>(interrupted, "_ready")[2] = 1300000;
         FixtureField<int[]>(interrupted, "_hp")[0] = 60;
         interrupted.Advance(1399999);

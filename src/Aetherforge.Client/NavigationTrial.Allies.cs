@@ -21,6 +21,7 @@ public partial class NavigationTrial
     private long _attempt = 1;
     private long _nextAttempt = 1;
     private bool _batchVerified;
+    private bool _impactRegression;
     private bool _impactReplay;
     private bool _allyCheck, _lethalSentry, _encounterVerified, _clipFrames;
     private long _clipAt = -50000;
@@ -46,7 +47,8 @@ public partial class NavigationTrial
         if (!_model.Complete || UsePrimitiveActors || _automated && !_allyCheck) return;
         if (_encounter == null)
         {
-            _encounter = new TrialEncounter(_model, _lethalSentry, _attempt);
+            _encounter = _impactRegression ? TrialEncounter.CreateImpactRegression(_model, _lethalSentry, _attempt)
+                : new TrialEncounter(_model, _lethalSentry, _attempt);
             _impacts.Bind(_encounter);
             _routeFrames = _frames.Count;
         }
@@ -185,7 +187,7 @@ public partial class NavigationTrial
 
     private static object ImpactEvidence(TrialImpact i) => new
     {
-        i.Generation,i.Sequence,i.ActionId,i.Source,i.Target,kind=i.Kind.ToString(),i.StartUs,i.DueUs,
+        i.Generation,i.Sequence,i.ActionId,i.Source,i.Target,kind=i.Kind.ToString(),i.StartUs,i.DueUs,i.ReleasedUs,
         i.AtUs,i.EndUs,i.Before,i.After,i.Delta,i.Power,i.Prevented,i.Outcome,i.Cancelled,
         sourcePosition=i.SourcePosition.ToString(),targetPosition=i.TargetPosition.ToString(),i.SourceHeading,i.TargetHeading
     };
@@ -218,13 +220,15 @@ public partial class NavigationTrial
     {
         combat.TimeUs, combat.ShieldActive, combat.ShieldAtUs, combat.Won, combat.Lost, combat.Hold,
         combat.PeakPostExpansions, combat.TotalPostExpansions, combat.PostTrace,
+        impactRegression = _impactRegression,
+        combat.NextSupportBasicUs, combat.NextInfusionUs, combat.HealingPatient, combat.HealingSearchUntilUs,
         posts = Enumerable.Range(0,3).Select(id => new { id, position=combat.Position(id).ToString(),
             post=combat.Post(id).ToString(), heading=combat.Heading(id), status=combat.PostStatus(id) }).ToArray(),
         hp = Enumerable.Range(0,4).Select(_impacts.Hp).ToArray(),
         _impacts.Cursor, _impacts.Generation, _impacts.Summarized,
         activeImpacts = _impacts.Active.Select(ImpactEvidence).ToArray(),
         actions = Enumerable.Range(0,4).Select(i => combat.Action(i) is { } action
-            ? new { action.Id, kind = action.Kind.ToString(), action.Target, action.StartUs, action.ImpactUs, action.EndUs,
+            ? new { action.Id, kind = action.Kind.ToString(), action.Target, action.StartUs, action.ImpactUs, action.ReleasedUs, action.EndUs,
                 phase = combat.ActionWasCancelled(i) ? "cancelled" : combat.TimeUs < action.ImpactUs ? "windup" : "recovery" } : null).ToArray(),
         impacts = combat.Impacts.Select(ImpactEvidence).ToArray(),
         cancellations = combat.Results.Where(i => i.Cancelled).Select(ImpactEvidence).ToArray()
@@ -241,6 +245,8 @@ public partial class NavigationTrial
                 var value = ally!;
                 string phase = combat.ActionWasCancelled(id) ? " ação cancelada" :
                     combat.Action(id) is { } action ? combat.TimeUs < action.ImpactUs ? " preparação" : " recuperação" : "";
+                if (id == 2 && combat.Action(id) is { } support)
+                    phase = (support.Kind == TrialActionKind.Infusion ? " infusão" : " ataque") + phase;
                 string post = combat.PostStatus(id) switch
                 {
                     "PathPending" => " · buscando posto",
@@ -249,6 +255,11 @@ public partial class NavigationTrial
                 };
                 return $"{TrialAllyVisual.Roles[id]} {_impacts.Hp(id)} HP · {value.Pose.Clip}{phase}{post} · LOD{value.Lod}";
             }));
+    }
+
+    private void AppendImpactIndicator()
+    {
+        if (_encounter is not { } combat) return;
         if (combat.Hold == "NavigationBlocked")
             _indicator.Text += " · Enter tenta liberar os postos";
         if (_impacts.Active.Count > 0)
@@ -306,7 +317,7 @@ public partial class NavigationTrial
 
     private bool DriveEncounterCheck()
     {
-        if (_encounterVerified && !_batchVerified && !_lethalSentry &&
+        if (_impactRegression && _encounterVerified && !_batchVerified && !_lethalSentry &&
             _encounter!.TimeUs >= 3700000)
         {
             _ = ExerciseImpactBatch();
@@ -329,6 +340,7 @@ public partial class NavigationTrial
             var before = CaptureState();
             AdvanceTrial(40001);
             Present(0);
+            UpdateIndicator();
             UpdateAllyOverlay();
             var pair = _impacts.Active.Where(i => i.AtUs > beforeUs).ToArray();
             if (pair.Length != 2 || pair[0].AtUs != 3800000 || pair[0].Delta != -14 ||
@@ -337,6 +349,10 @@ public partial class NavigationTrial
                 _impactVisuals.Count(visual => visual.Beam.Visible) != 2 ||
                 !_indicator.Text.Contains("Guarda -14 HP") || !_indicator.Text.Contains("Sentinela -22 HP"))
                 throw new InvalidOperationException("Both confirmed impacts must present their respective HP and cues.");
+            string footer = _indicator.Text;
+            UpdateIndicator();
+            if (_indicator.Text != footer || footer.Split(" · ").Count(part => part == "Sentinela -26 HP") != 1)
+                throw new InvalidOperationException("Impact capture footer was duplicated.");
             var after = CaptureState();
             var whole = _encounter.Fingerprint;
             await Capture("ally-impact-batch-40001us");
@@ -365,7 +381,7 @@ public partial class NavigationTrial
             RequireFraming();
             VerifyImpactGeneration();
             _allyEvidence.Add(new { impactBatch = true, elapsedUs = 40001, cursor = _impacts.Cursor,
-                bothBeams = true, pauseRestoreReplay = true, results = pair.Select(ImpactEvidence).ToArray() });
+                bothBeams = true, footer, pauseRestoreReplay = true, results = pair.Select(ImpactEvidence).ToArray() });
             _batchVerified = true;
         }
         catch (Exception error) { Fail(error); }
@@ -496,7 +512,7 @@ public partial class NavigationTrial
     private void RequireEncounterCoverage()
     {
         var encounter = _encounter!;
-        if (!_encounterVerified || (!_lethalSentry && !_batchVerified) || !encounter.Won ||
+        if (!_encounterVerified || (_impactRegression && !_lethalSentry && !_batchVerified) || !encounter.Won ||
             _impacts.Cursor != encounter.ResultCount ||
             encounter.Results.Select(i => i.ActionId).Distinct().Count() != encounter.ResultCount ||
             !encounter.Impacts.Any(i => i.Kind == TrialActionKind.Melee && i.After < i.Before) ||
@@ -511,5 +527,7 @@ public partial class NavigationTrial
         else if (!_captures.Contains("ally-shield-brace") || !encounter.Impacts.Any(i => i.After > i.Before) ||
             !encounter.Impacts.Any(i => i.Kind == TrialActionKind.SentryStrike && i.Before - i.After == 14))
             throw new InvalidOperationException("Missing brace, shield mitigation or infusion.");
+        if (!_impactRegression && !encounter.Impacts.Any(i => i.Kind == TrialActionKind.AlchemistBasic && i.Delta == -2))
+            throw new InvalidOperationException("Missing authoritative alchemist basic attack.");
     }
 }

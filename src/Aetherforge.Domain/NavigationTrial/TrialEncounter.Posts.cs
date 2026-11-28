@@ -63,8 +63,8 @@ namespace Aetherforge.Domain.NavigationTrial
             for (int id = 0; id < Sentry; id++)
             {
                 if (_hp[id] == 0 || _actions[id].HasValue) continue;
-                int patient = id == 2 ? Patient() : -1;
-                int focus = patient >= 0 ? patient : Sentry;
+                int focus = id != Alchemist ? Sentry : !_impactRegression ? SupportFocus : Patient();
+                if (focus < 0) focus = Sentry;
                 var intent = _intents[id];
                 var center = Position(focus).Rounded;
                 bool changed = intent.Focus != focus;
@@ -73,6 +73,14 @@ namespace Aetherforge.Domain.NavigationTrial
                 bool invalid = intent.Status == "Reserved" && Reject(id, intent.Goal!.Value, focus) != null;
                 var actor = _movement.Actors[id];
                 bool blocked = actor.BlockedUs >= 1000000;
+                bool healHere = CanHealAtAnchor(id, focus);
+                if (!_impactRegression && id == Alchemist && changed && intent.Status == "PathPending")
+                {
+                    intent.Status = "Stale";
+                    intent.Search = null;
+                    intent.Goal = null;
+                    intent.Path = null;
+                }
                 // The displacement threshold protects a reservation. A failed
                 // query can be retried when its inputs change by any amount.
                 long recoveryAt = intent.NoPathSince + NoPathRecoveryUs;
@@ -83,9 +91,9 @@ namespace Aetherforge.Domain.NavigationTrial
                 // A first assignment waits for the earlier role's recovery
                 // window. Existing posts keep their commitment and movement.
                 if ((intent.Key == 0 || intent.Status == "Stale" || changed || invalid || blocked || relocate || recover || recheck) &&
-                    !_intents.Take(id).Where((post, slot) => _hp[slot] > 0).Any(post =>
+                    (healHere || !_intents.Take(id).Where((post, slot) => _hp[slot] > 0).Any(post =>
                         post.Status == "PathPending" ||
-                        intent.Key == 0 && post.Status == "NoPath" && TimeUs < post.NoPathSince + NoPathRecoveryUs))
+                        intent.Key == 0 && post.Status == "NoPath" && TimeUs < post.NoPathSince + NoPathRecoveryUs)))
                 {
                     string reason = changed ? "Focus" : invalid ? "InvalidPost" : blocked ? "Blocked" :
                         recover ? "NoPathRecovery" : recheck ? "NoPathInputsChanged" : relocate ? "Displaced" : "Initial";
@@ -156,6 +164,16 @@ namespace Aetherforge.Domain.NavigationTrial
             intent.Until = TimeUs + CommitmentUs; intent.Goal = null; intent.Path = null; intent.Search = null;
             intent.SearchInputs = PostSearchInputs(id);
 
+            // A valid stationary cure can use the position already occupied.
+            if (CanHealAtAnchor(id, focus))
+            {
+                intent.Goal = intent.Origin;
+                intent.Path = new List<TrialPoint> { intent.Origin };
+                intent.Status = "PathPending";
+                Trace(id, $"Request {intent.Key} {reason} target={focus} current healing post");
+                return;
+            }
+
             var ordered = CandidatePosts(id, focus, center);
             var rejects = new SortedDictionary<string, int>();
             var goals = new List<(TrialPoint Point, long Penalty)>();
@@ -184,6 +202,9 @@ namespace Aetherforge.Domain.NavigationTrial
                 intent.Search = new TrialSearch(_movement.Grid, intent.Origin, _movement.Branch, intent.Key, goals, reserved);
             intent.Status = "PathPending";
         }
+
+        private bool CanHealAtAnchor(int id, int focus) => !_impactRegression && id == Alchemist && focus != Sentry &&
+            _movement.Actors[id].SegmentUs == 0 && Reject(id, _movement.Actors[id].Anchor, focus) == null;
 
         private IEnumerable<TrialPoint> CandidatePosts(int id, int focus, TrialPoint center)
         {
@@ -251,6 +272,10 @@ namespace Aetherforge.Domain.NavigationTrial
             var map = _movement.Grid.Map;
             if (!map.Clear(point)) return "Solid";
             var at = new TrialRational(point);
+            // The movement solver already certifies the occupied pose. Casting
+            // here does not require a new cohesion certificate to future posts.
+            if (!_impactRegression && id == Alchemist && focus != Sentry && at.SamePosition(Position(id)))
+                return SpatialFailure(at, Position(focus), Range(id, focus));
             for (int j = 0; j <= Sentry; j++)
             {
                 if (j == id || _hp[j] == 0) continue;
@@ -261,7 +286,7 @@ namespace Aetherforge.Domain.NavigationTrial
                 if (!TrialMap.Separated(point, point, dest, dest)) return "Occupied";
                 if (!CohesivePost(point, dest) || !CohesivePost(point, other.Rounded)) return "Cohesion";
             }
-            return SpatialFailure(at, Position(focus), id == 2 && focus == Sentry ? 4500000 : Range(id));
+            return SpatialFailure(at, Position(focus), Range(id, focus));
         }
 
         private bool CohesivePost(TrialPoint a, TrialPoint b)
@@ -284,11 +309,12 @@ namespace Aetherforge.Domain.NavigationTrial
         private int[] UncoveredAllies(TrialPoint point)
         {
             var at = new TrialRational(point);
-            return Enumerable.Range(0, Sentry).Where(id => id != 2 && _hp[id] > 0 &&
-                SpatialFailure(at, Position(id), Range(2)) != null).ToArray();
+            return Enumerable.Range(0, Sentry).Where(id => id != Alchemist && _hp[id] > 0 &&
+                SpatialFailure(at, Position(id), Range(Alchemist, id)) != null).ToArray();
         }
 
-        private static long Range(int id) => id == 1 ? 5000000 : id == 2 ? 6000000 : 1600000;
+        private static long Range(int id, int target) => id == 1 ? 5000000 :
+            id == Alchemist ? (target == Sentry ? 4500000 : 6000000) : 1600000;
         private string? SpatialFailure(TrialRational a, TrialRational b, long max)
         {
             BigInteger d = a.D * b.D, x = a.X * b.D - b.X * a.D, z = a.Z * b.D - b.Z * a.D;

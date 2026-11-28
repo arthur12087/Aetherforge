@@ -72,6 +72,7 @@ internal static class TrialPostChecks
               turn.PostTrace.Any(e => e.StartsWith($"{startsAt}:1:Start Ranged") && e.Contains("error=15000")),
               "First shot begins at the confirmed alignment boundary");
         var noPathRecovery = CheckNoPathRecovery(march, check);
+        var supportAgenda = TrialSupportChecks.Run(march, check);
         object? directed = null;
         if (march.Branch == TrialBranch.North)
         {
@@ -98,6 +99,7 @@ internal static class TrialPostChecks
             firstShotStartsUs = startsAt,
             contacts,
             noPathRecovery,
+            supportAgenda,
             directed,
             advanceMs = new { count = frames.Count, p95 = frames[(int)(.95 * frames.Count)], peak = frames.Last() }
         };
