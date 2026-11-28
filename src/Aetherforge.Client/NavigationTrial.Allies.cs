@@ -13,17 +13,23 @@ public partial class NavigationTrial
     private readonly List<object> _allyEvidence = new();
     private TrialEncounter? _encounter;
     private Node3D? _sentry;
-    private MeshInstance3D? _beam;
-    private StandardMaterial3D? _beamMaterial;
+    private readonly TrialImpactPresentation _impacts = new();
+    private readonly List<(MeshInstance3D Beam, Label3D Number)> _impactVisuals = new();
+    private readonly List<object> _impactTrace = new();
+    private Node3D? _impactRoot;
     private long _presentedUs;
     private long _attempt = 1;
+    private long _nextAttempt = 1;
+    private bool _batchVerified;
+    private bool _impactReplay;
     private bool _allyCheck, _lethalSentry, _encounterVerified, _clipFrames;
     private long _clipAt = -50000;
     private int _clipIndex;
     private int _routeFrames;
 
     private sealed record TrialViewCheckpoint(TrialSimulation Navigation, TrialEncounter? Encounter,
-        TrialAllyVisual.Snapshot?[] Allies, (Vector3 focus, float extent, bool bound) Camera, Vector2I Viewport, long Attempt);
+        TrialAllyVisual.Snapshot?[] Allies, (Vector3 focus, float extent, bool bound) Camera, Vector2I Viewport,
+        long Attempt, TrialImpactPresentation.Snapshot Impacts);
 
     private long PresentationTimeUs => _model.TimeUs + (_encounter?.TimeUs ?? 0);
     private static Vector3 WorldPoint(TrialPoint p) => new(p.X / 1e6f, 0, p.Z / 1e6f);
@@ -40,17 +46,22 @@ public partial class NavigationTrial
         if (!_model.Complete || UsePrimitiveActors || _automated && !_allyCheck) return;
         if (_encounter == null)
         {
-            _encounter = new TrialEncounter(_model, _lethalSentry);
+            _encounter = new TrialEncounter(_model, _lethalSentry, _attempt);
+            _impacts.Bind(_encounter);
             _routeFrames = _frames.Count;
         }
         long untilShield = 2600000 - _encounter.TimeUs;
+        IReadOnlyList<TrialImpact> beforeShield = Array.Empty<TrialImpact>();
         if (_allyCheck && !_lethalSentry && untilShield > 0 && elapsed >= untilShield)
         {
-            _encounter.Advance(untilShield);
+            beforeShield = _encounter.Advance(untilShield);
             _encounter.TryShield();
             elapsed -= untilShield;
         }
-        _encounter.Advance(elapsed);
+        var batch = _encounter.Advance(elapsed);
+        if (beforeShield.Count > 0) _impacts.Consume(beforeShield, _encounter.TimeUs, _allyCheck ? TraceImpact : null);
+        if (batch.Count > 0) _impacts.Consume(batch, _encounter.TimeUs, _allyCheck ? TraceImpact : null);
+        _impacts.Expire(_encounter.TimeUs);
     }
 
     private void CreateEncounterVisuals(Node3D world)
@@ -59,10 +70,8 @@ public partial class NavigationTrial
         world.AddChild(_sentry);
         Box(_sentry, new Vector3(0,.35f,0), new Vector3(.7f,.7f,.7f), new Color(.37f,.19f,.14f));
         Box(_sentry, new Vector3(0,.94f,0), new Vector3(.58f,.48f,.58f), new Color(.69f,.29f,.17f));
-        _beamMaterial = new StandardMaterial3D { ShadingMode = BaseMaterial3D.ShadingModeEnum.Unshaded };
-        _beam = new MeshInstance3D { Mesh = new BoxMesh { Size = new Vector3(.028f,.028f,1) },
-            MaterialOverride = _beamMaterial, Visible = false };
-        world.AddChild(_beam);
+        _impactRoot = new Node3D();
+        world.AddChild(_impactRoot);
     }
 
     private void ResetAllyPresentation()
@@ -76,7 +85,8 @@ public partial class NavigationTrial
             ally.Reset(_actors[i], new Vector3((float)p.MetresX,0,(float)p.MetresZ), Heading(actor));
         }
         if (_sentry != null) _sentry.Visible = false;
-        if (_beam != null) _beam.Visible = false;
+        _impacts.Bind(null);
+        if (_impactRoot != null) _impactRoot.Visible = false;
     }
 
     private double PresentAllies()
@@ -101,32 +111,93 @@ public partial class NavigationTrial
     private void PresentEncounterFeedback()
     {
         _sentry!.Visible = _encounter is { Won: false };
-        _beam!.Visible = false;
+        _impactRoot!.Visible = _encounter != null;
         if (_encounter is not { } encounter) return;
         _sentry.Position = WorldPoint(encounter.Post(TrialEncounter.Sentry));
         _sentry.Scale = encounter.Action(TrialEncounter.Sentry) is { } action && encounter.TimeUs < action.ImpactUs
             ? new Vector3(1,1.12f,1) : Vector3.One;
-        if (encounter.LastImpact is not { } impact || encounter.TimeUs - impact.AtUs >= 140000 ||
-            impact.Before == impact.After) return;
-
-        var sentryAim = _sentry.Position + new Vector3(0, .94f, 0);
-        var from = impact.Source == TrialEncounter.Sentry ? sentryAim : _allies[impact.Source]!.Muzzle.GlobalPosition;
-        var to = impact.Target == TrialEncounter.Sentry ? sentryAim : _allies[impact.Target]!.Aim.GlobalPosition;
-        _beam.Position = (from + to) / 2;
-        if (from.DistanceSquaredTo(to) < .001f) return;
-        _beam.LookAt(to, Vector3.Up);
-        _beam.Scale = new Vector3(1,1,from.DistanceTo(to));
-        _beamMaterial!.AlbedoColor = impact.After > impact.Before ? new Color(.55f,1,.52f) : new Color(1,.66f,.36f);
-        _beam.Visible = true;
+        Span<int> lane = stackalloc int[4];
+        lane.Clear();
+        for (int i = 0; i < _impacts.Active.Count; i++)
+        {
+            var impact = _impacts.Active[i];
+            var (beam, number) = ImpactVisual(i);
+            long age = encounter.TimeUs - impact.AtUs;
+            var from = ContactPoint(impact.SourcePosition);
+            var to = ContactPoint(impact.TargetPosition);
+            var color = impact.Delta > 0 ? new Color(.55f,1,.52f) :
+                impact.Delta < 0 ? new Color(1,.66f,.36f) : new Color(.88f,.88f,.88f);
+            beam.Visible = impact.Delta != 0 && age <= TrialImpactPresentation.CueUs &&
+                from.DistanceSquaredTo(to) > .001f;
+            if (beam.Visible)
+            {
+                var offset = Vector3.Up * (.05f * impact.Source);
+                beam.Position = (from + to) / 2 + offset;
+                beam.LookAt(to + offset, Vector3.Up);
+                beam.Scale = new Vector3(1,1,from.DistanceTo(to));
+                ((StandardMaterial3D)beam.MaterialOverride).AlbedoColor = color;
+            }
+            int slot = lane[impact.Target]++;
+            float offsetX = slot % 2 == 0 ? -.86f * (slot / 2) : .86f * ((slot + 1) / 2);
+            number.Position = to + Vector3.Up * .59f + _camera.GlobalBasis.X * offsetX;
+            number.Modulate = color;
+            number.Text = ImpactText(impact);
+            number.Visible = true;
+        }
+        for (int i = _impacts.Active.Count; i < _impactVisuals.Count; i++)
+        {
+            _impactVisuals[i].Beam.Hide();
+            _impactVisuals[i].Number.Hide();
+        }
     }
 
+    private static Vector3 ContactPoint(TrialRational position) =>
+        new((float)position.MetresX, .94f, (float)position.MetresZ);
+
+    private static string ImpactText(TrialImpact impact) => impact.Delta != 0
+        ? $"{impact.Delta:+0;-0} HP" : impact.Outcome switch
+        {
+            "OutOfRange" => "Fora de alcance",
+            "Occluded" => "Sem visão",
+            "NoMissingHealth" => "HP cheio",
+            _ => impact.Outcome
+        };
+
+    private (MeshInstance3D Beam, Label3D Number) ImpactVisual(int index)
+    {
+        if (index == _impactVisuals.Count)
+        {
+            var beam = new MeshInstance3D { Mesh = new BoxMesh { Size = new Vector3(.028f,.028f,1) },
+                MaterialOverride = new StandardMaterial3D { ShadingMode = BaseMaterial3D.ShadingModeEnum.Unshaded } };
+            var number = new Label3D { FontSize = 54, PixelSize = .004f, OutlineSize = 10,
+                Billboard = BaseMaterial3D.BillboardModeEnum.Enabled, NoDepthTest = true };
+            _impactRoot!.AddChild(beam);
+            _impactRoot.AddChild(number);
+            _impactVisuals.Add((beam, number));
+        }
+        return _impactVisuals[index];
+    }
+
+    private void TraceImpact(TrialImpact impact, string cue) => _impactTrace.Add(new
+    {
+        result = ImpactEvidence(impact), cue, frame = _frame, presentedAtUs = _encounter!.TimeUs, replay = _impactReplay
+    });
+
+    private static object ImpactEvidence(TrialImpact i) => new
+    {
+        i.Generation,i.Sequence,i.ActionId,i.Source,i.Target,kind=i.Kind.ToString(),i.StartUs,i.DueUs,
+        i.AtUs,i.EndUs,i.Before,i.After,i.Delta,i.Power,i.Prevented,i.Outcome,i.Cancelled,
+        sourcePosition=i.SourcePosition.ToString(),targetPosition=i.TargetPosition.ToString(),i.SourceHeading,i.TargetHeading
+    };
+
     private TrialViewCheckpoint CaptureState() => new(_model.Checkpoint(), _encounter?.Checkpoint(),
-        _allies.Select(ally => ally?.Checkpoint()).ToArray(), _rig.Checkpoint(), _viewport.Size, _attempt);
+        _allies.Select(ally => ally?.Checkpoint()).ToArray(), _rig.Checkpoint(), _viewport.Size, _attempt, _impacts.Checkpoint());
 
     private void RestoreState(TrialViewCheckpoint snapshot)
     {
         _model = TrialSimulation.Restore(snapshot.Navigation, _grid);
         _encounter = snapshot.Encounter is { } encounter ? TrialEncounter.Restore(encounter) : null;
+        _impacts.Restore(snapshot.Impacts, _encounter);
         _attempt = snapshot.Attempt;
         _presentedUs = PresentationTimeUs;
         _accumulator = 0;
@@ -149,35 +220,42 @@ public partial class NavigationTrial
         combat.PeakPostExpansions, combat.TotalPostExpansions, combat.PostTrace,
         posts = Enumerable.Range(0,3).Select(id => new { id, position=combat.Position(id).ToString(),
             post=combat.Post(id).ToString(), heading=combat.Heading(id), status=combat.PostStatus(id) }).ToArray(),
-        hp = Enumerable.Range(0,4).Select(combat.Hp).ToArray(),
+        hp = Enumerable.Range(0,4).Select(_impacts.Hp).ToArray(),
+        _impacts.Cursor, _impacts.Generation, _impacts.Summarized,
+        activeImpacts = _impacts.Active.Select(ImpactEvidence).ToArray(),
         actions = Enumerable.Range(0,4).Select(i => combat.Action(i) is { } action
-            ? new { kind = action.Kind.ToString(), action.Target, action.StartUs, action.ImpactUs, action.EndUs,
-                phase = combat.TimeUs < action.ImpactUs ? "windup" : "recovery" } : null).ToArray(),
-        impacts = combat.Impacts.Select(i => new { i.Sequence, i.Source, i.Target, kind=i.Kind.ToString(), i.AtUs,i.Before,i.After,i.Outcome }).ToArray()
+            ? new { action.Id, kind = action.Kind.ToString(), action.Target, action.StartUs, action.ImpactUs, action.EndUs,
+                phase = combat.ActionWasCancelled(i) ? "cancelled" : combat.TimeUs < action.ImpactUs ? "windup" : "recovery" } : null).ToArray(),
+        impacts = combat.Impacts.Select(ImpactEvidence).ToArray(),
+        cancellations = combat.Results.Where(i => i.Cancelled).Select(ImpactEvidence).ToArray()
     };
 
     private void UpdateAllyOverlay()
     {
         if (_encounter is not { } combat) return;
         string status = combat.Hold.Length > 0 ? combat.Hold
-            : combat.Won ? "Vitória" : combat.Lost ? "Derrota" : $"Sentinela {combat.Hp(3)} HP";
+            : combat.Won ? "Vitória" : combat.Lost ? "Derrota" : $"Sentinela {_impacts.Hp(3)} HP";
         _status.Text = $"Pátio de prova · {status} · {combat.TimeUs/1e6:0.00}s · F escudo · Espaço pausa · C/R checkpoint\n" +
             string.Join("   ", _allies.Select((ally, id) =>
             {
                 var value = ally!;
-                string phase = combat.Action(id) is { } action ? combat.TimeUs < action.ImpactUs ? " preparação" : " recuperação" : "";
+                string phase = combat.ActionWasCancelled(id) ? " ação cancelada" :
+                    combat.Action(id) is { } action ? combat.TimeUs < action.ImpactUs ? " preparação" : " recuperação" : "";
                 string post = combat.PostStatus(id) switch
                 {
                     "PathPending" => " · buscando posto",
                     "NoPath" => " · sem posto",
                     _ => ""
                 };
-                return $"{TrialAllyVisual.Roles[id]} {combat.Hp(id)} HP · {value.Pose.Clip}{phase}{post} · LOD{value.Lod}";
+                return $"{TrialAllyVisual.Roles[id]} {_impacts.Hp(id)} HP · {value.Pose.Clip}{phase}{post} · LOD{value.Lod}";
             }));
         if (combat.Hold == "NavigationBlocked")
             _indicator.Text += " · Enter tenta liberar os postos";
-        if (combat.LastImpact is TrialImpact result)
-            _indicator.Text += $" · {result.Kind} {result.After-result.Before:+0;-0;0} HP";
+        if (_impacts.Active.Count > 0)
+            _indicator.Text += " · " + string.Join(" · ", _impacts.Active.Select(impact =>
+                $"{(impact.Target == TrialEncounter.Sentry ? "Sentinela" : TrialAllyVisual.Roles[impact.Target])} {ImpactText(impact)}"));
+        else if (_impacts.Summarized > 0)
+            _indicator.Text += $" · {_impacts.Summarized} impactos resumidos";
     }
 
     private string? EncounterCapture()
@@ -186,7 +264,7 @@ public partial class NavigationTrial
         if (combat.Impacts.Count == 0 && _allies.Any(a => a!.Pose.Clip == "march") &&
             !_captures.Contains("ally-post-march")) return "ally-post-march";
         if (_allies[0]!.Pose.Clip == "shield_brace" && !_captures.Contains("ally-shield-brace")) return "ally-shield-brace";
-        if (combat.LastImpact is { } impact)
+        foreach (var impact in _impacts.Active)
         {
             string label = $"ally-impact-{impact.Kind}" + (impact.After == 0 ? "-lethal" : "");
             if (!_captures.Contains(label)) return label;
@@ -228,10 +306,95 @@ public partial class NavigationTrial
 
     private bool DriveEncounterCheck()
     {
+        if (_encounterVerified && !_batchVerified && !_lethalSentry &&
+            _encounter!.TimeUs >= 3700000)
+        {
+            _ = ExerciseImpactBatch();
+            return true;
+        }
         if (_encounterVerified || _encounter!.Action(0) is not { Kind: TrialActionKind.Melee } action ||
             _encounter.TimeUs >= action.ImpactUs) return false;
         _ = ExerciseEncounter();
         return true;
+    }
+
+    private async Task ExerciseImpactBatch()
+    {
+        _checking = true;
+        try
+        {
+            const long beforeUs = 3799999;
+            AdvanceTrial(beforeUs - _encounter!.TimeUs);
+            Present(0);
+            var before = CaptureState();
+            AdvanceTrial(40001);
+            Present(0);
+            UpdateAllyOverlay();
+            var pair = _impacts.Active.Where(i => i.AtUs > beforeUs).ToArray();
+            if (pair.Length != 2 || pair[0].AtUs != 3800000 || pair[0].Delta != -14 ||
+                pair[1].AtUs != 3840000 || pair[1].Delta != -22 ||
+                _impacts.Hp(0) != 86 || _impacts.Hp(TrialEncounter.Sentry) != 96 ||
+                _impactVisuals.Count(visual => visual.Beam.Visible) != 2 ||
+                !_indicator.Text.Contains("Guarda -14 HP") || !_indicator.Text.Contains("Sentinela -22 HP"))
+                throw new InvalidOperationException("Both confirmed impacts must present their respective HP and cues.");
+            var after = CaptureState();
+            var whole = _encounter.Fingerprint;
+            await Capture("ally-impact-batch-40001us");
+
+            _model.Paused = true;
+            AdvanceTrial(980000);
+            Present(0);
+            if (_encounter.Fingerprint != whole || !_impacts.Active.Contains(pair[0]) || !_impacts.Active.Contains(pair[1]))
+                throw new InvalidOperationException("Pause expired impact feedback.");
+            RestoreState(after);
+            int traces = _impactTrace.Count;
+            _impacts.Consume(pair, _encounter.TimeUs, TraceImpact);
+            if (_impactTrace.Count != traces || _impacts.Cursor != pair[1].Sequence)
+                throw new InvalidOperationException("Restore after impact replayed a consumed cue.");
+
+            _impactReplay = true;
+            RestoreState(before);
+            AdvanceTrial(1);
+            AdvanceTrial(39999);
+            AdvanceTrial(1);
+            if (_encounter.Fingerprint != whole || !_impacts.Active.SequenceEqual(after.Impacts.Active) ||
+                _impacts.Cursor != after.Impacts.Cursor || _impactTrace.Count != traces + 2)
+                throw new InvalidOperationException("Partition and restore changed the impact batch.");
+            RestoreState(after);
+            Present(0);
+            RequireFraming();
+            VerifyImpactGeneration();
+            _allyEvidence.Add(new { impactBatch = true, elapsedUs = 40001, cursor = _impacts.Cursor,
+                bothBeams = true, pauseRestoreReplay = true, results = pair.Select(ImpactEvidence).ToArray() });
+            _batchVerified = true;
+        }
+        catch (Exception error) { Fail(error); }
+        finally { _impactReplay = false; _checking = false; }
+    }
+
+    private void VerifyImpactGeneration()
+    {
+        var old = new TrialEncounter(_model, generation: _attempt);
+        var fresh = new TrialEncounter(_model, generation: _nextAttempt + 1);
+        var presentation = new TrialImpactPresentation();
+        presentation.Bind(old);
+        var oldBatch = old.Advance(640000);
+        presentation.Consume(oldBatch, old.TimeUs, null);
+        presentation.Bind(fresh);
+        var freshBatch = fresh.Advance(640000);
+        int cues = 0;
+        presentation.Consume(oldBatch, fresh.TimeUs, (_, _) => cues++);
+        presentation.Consume(freshBatch, fresh.TimeUs, (_, _) => cues++);
+        if (cues != 1 || presentation.Cursor != 1 || presentation.Hp(TrialEncounter.Sentry) != 218)
+            throw new InvalidOperationException("A fresh generation did not consume its own sequence 1.");
+
+        var slow = new TrialEncounter(_model, generation: fresh.Generation);
+        presentation.Bind(slow);
+        var expired = slow.Advance(900001);
+        presentation.Consume(expired, slow.TimeUs, null);
+        if (presentation.Cursor != 1 || presentation.Summarized != 1 || presentation.Active.Count != 0 ||
+            presentation.Hp(TrialEncounter.Sentry) != 218)
+            throw new InvalidOperationException("An expired cue discarded HP or appeared late.");
     }
 
     private async Task ExerciseEncounter()
@@ -333,7 +496,9 @@ public partial class NavigationTrial
     private void RequireEncounterCoverage()
     {
         var encounter = _encounter!;
-        if (!_encounterVerified || !encounter.Won || encounter.Impacts.Select(i => i.Sequence).Distinct().Count() != encounter.Impacts.Count ||
+        if (!_encounterVerified || (!_lethalSentry && !_batchVerified) || !encounter.Won ||
+            _impacts.Cursor != encounter.ResultCount ||
+            encounter.Results.Select(i => i.ActionId).Distinct().Count() != encounter.ResultCount ||
             !encounter.Impacts.Any(i => i.Kind == TrialActionKind.Melee && i.After < i.Before) ||
             !encounter.Impacts.Any(i => i.Kind == TrialActionKind.Ranged && i.After < i.Before))
             throw new InvalidOperationException("Missing authoritative encounter or checkpoint coverage.");

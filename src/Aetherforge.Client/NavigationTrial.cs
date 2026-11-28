@@ -101,7 +101,7 @@ public partial class NavigationTrial : Node
     private static StandardMaterial3D Material(Color c)=>new StandardMaterial3D{AlbedoColor=c,Roughness=1,
         Transparency=c.A<1?BaseMaterial3D.TransparencyEnum.Alpha:BaseMaterial3D.TransparencyEnum.Disabled};
     private static void Box(Node3D parent,Vector3 pos,Vector3 size,Color color)=>parent.AddChild(new MeshInstance3D{Position=pos,Mesh=new BoxMesh{Size=size},MaterialOverride=Material(color)});
-    private void Bind(TrialSimulation model){_model=model;_encounter=null;_attempt++;_accumulator=0;_rig.Reset();ResetAllyPresentation();}
+    private void Bind(TrialSimulation model){_model=model;_encounter=null;_attempt=++_nextAttempt;_accumulator=0;_rig.Reset();ResetAllyPresentation();}
     private void ResizeViewport()
     {
         _windowSize=GetWindow().Size;
@@ -329,7 +329,7 @@ public partial class NavigationTrial : Node
             workingSet=Process.GetCurrentProcess().WorkingSet64,managedMemory=GC.GetTotalMemory(false),
             checkpointVerified=_checkpointVerified,transitionsVerified=_transitionsVerified,_offscreenPlateFrames,_offscreenBodyFrames,_minimumBodyMargin,_minimumQuadMargin,requiredMargin=TrialGroupCamera.MarginPixels,
             geometryMethod=UsePrimitiveActors?"primitive mesh bounds and camera-facing Label3D quads":"reviewed wrapper animation envelopes and camera-facing Label3D quads",
-            allyCheck=_allyCheck,allyChecks=_allyEvidence,northReturnCheck=_northReturnCheck,_maximumGroundExtent,_maximumRequiredExtent,viewport=new[]{_viewport.Size.X,_viewport.Size.Y},frames=Stats(journeyFrames),navigation=Stats(journeyNavigation),camera=Stats(journeyCamera),wallSeconds=_wall.Elapsed.TotalSeconds,
+            allyCheck=_allyCheck,allyChecks=_allyEvidence,impactTrace=_impactTrace,northReturnCheck=_northReturnCheck,_maximumGroundExtent,_maximumRequiredExtent,viewport=new[]{_viewport.Size.X,_viewport.Size.Y},frames=Stats(journeyFrames),navigation=Stats(journeyNavigation),camera=Stats(journeyCamera),wallSeconds=_wall.Elapsed.TotalSeconds,
             navigationAndPresentation=Stats(combined),routeNavigationAndPresentation=Stats(_routeFrames>0?combined.Take(_routeFrames).ToList():combined),
             encounterNavigationAndPresentation=_routeFrames>0?Stats(combined.Skip(_routeFrames).ToList()):null,
             restoreTiming=_restoreTiming,

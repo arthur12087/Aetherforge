@@ -81,7 +81,8 @@ internal static class TrialPostChecks
                 search = CheckSearch(march, check),
                 commitment = CheckCommitment(march, check),
                 occupied = CheckOccupied(march, check),
-                occlusion = CheckOcclusion(march, check)
+                occlusion = CheckOcclusion(march, check),
+                impactBatches = TrialImpactChecks.Run(march, check)
             };
         }
         frames.Sort();

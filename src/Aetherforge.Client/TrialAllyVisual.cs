@@ -135,7 +135,7 @@ internal sealed class TrialAllyVisual
             {
                 clip = "death"; cue = lethal.AtUs; phase = (now - cue) / 1e6;
             }
-            else if (encounter.Action(actor) is TrialAction action)
+            else if (!encounter.ActionWasCancelled(actor) && encounter.Action(actor) is TrialAction action)
             {
                 (clip, double marker) = action.Kind switch
                 {
