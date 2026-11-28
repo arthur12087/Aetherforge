@@ -100,7 +100,9 @@ public partial class ExpeditionView
         var spatial = view.Spatial!;
         if (spatial.Hold is ExpeditionHold.NavigationBlocked or ExpeditionHold.NavigationBudgetExceeded)
             ExecuteRoute(RouteAction.ResumeNavigation);
-        else if (Simulation.IsTerminal && spatial.ContinuationHeld && spatial.Hold != ExpeditionHold.DefeatFloor)
+        else if (spatial.Hold == ExpeditionHold.DefeatFloor || view.Phase == ExpeditionPhase.Retreated)
+            ResetSimulation();
+        else if (Simulation.IsTerminal && spatial.ContinuationHeld)
         {
             if (spatial.StopAtEnd)
                 Simulation.Execute(new ContinuationCommand(Guid.NewGuid().ToString("N"), view.SessionId,
@@ -108,8 +110,6 @@ public partial class ExpeditionView
             Simulation.Execute(new ContinuationCommand(Guid.NewGuid().ToString("N"), view.SessionId,
                 view.AttemptId, ContinuationAction.ContinueRoute));
         }
-        else if (spatial.Hold == ExpeditionHold.DefeatFloor || view.Phase == ExpeditionPhase.Retreated)
-            ResetSimulation();
         else if (view.Management != ExpeditionManagement.Active)
             ExecuteRoute(RouteAction.SetPaused, !view.Paused);
     }

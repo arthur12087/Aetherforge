@@ -224,6 +224,7 @@ public partial class ExpeditionSpatialPresentationCheck : Node
         Sim.Execute(new RouteCommand(Guid.NewGuid().ToString("N"), session, attempt, RouteAction.RestartRoute));
         while (Sim.Phase == ExpeditionPhase.March && Sim.Elapsed < 30) Step(.05, null);
         await CheckScheduledTie();
+        CheckRetreatControl();
     }
 
     private async Task CheckScheduledTie()
@@ -242,16 +243,41 @@ public partial class ExpeditionSpatialPresentationCheck : Node
         Field(combat.GetType(), "MotionUntil").SetValue(combat, now);
         Field(combat.GetType(), "MoveMask").SetValue(combat, 0);
         Field(combat.GetType(), "ActionSequence").SetValue(combat, 2L);
+        typeof(ExpeditionEnemy).GetProperty(nameof(ExpeditionEnemy.Health))!.SetValue(Sim.Enemies[0], 10f);
         Commit(guard, NewAction(1, 0, 3, ExpeditionActionProfile.Guard, 500, impact - 240_000));
         Commit(gunner, NewAction(2, 1, 3, ExpeditionActionProfile.Gunner, 50, impact - 120_000));
 
         var batch = Step(.000001, "scheduled-tie");
         var settled = batch.Confirmed.Where(e => e.Spatial?.AtUs == impact).ToArray();
-        Check(settled.Length >= 2 && settled[0].Kind == "ActionResolved" && settled[0].Spatial!.IsLethal &&
+        Check(settled.Length >= 2 && settled[0].Kind == "ActionResolved" &&
+            settled[0].Spatial is { IsLethal: true, EffectiveAmount: 10f } &&
             settled[1].Kind == "ActionCancelled" && settled[1].Spatial?.Reason == "TargetDead" &&
             settled.All(e => e.Kind != "ActionReleased") && _cues.Count == 1 && _cues[0].Cue == "metal",
             "Scheduler tie: first lethal impact cancels due ranged action at the same microsecond");
+        int lethal = settled[0].Id;
+        Require(Stage.Hud.SpatialNumbers().Any(n => n.Id == lethal && n.Actor == 3),
+            "29-D matching lethal −10 reaches the first enemy HUD");
         await Capture("scheduled-tie");
+        for (int frame = 1; frame <= 20; frame++)
+        {
+            Step(.033333, $"29-D-lethal-{frame}");
+            if (frame is 9 or 19) await Capture($"29-D-lethal-{frame}");
+        }
+        Check(Stage.Hud.SpatialNumbers().All(n => n.Id != lethal), "29-D lethal −10 sampled and expired on the same 650 ms window");
+    }
+
+    private void CheckRetreatControl()
+    {
+        long attempt = Sim.AttemptId;
+        int count = Sim.Rewards.Receipts.Count;
+        Sim.Execute(new RouteCommand(Guid.NewGuid().ToString("N"), Sim.SessionId, attempt, RouteAction.Retreat));
+        var retreated = Step(0, "retreat-result");
+        Require(retreated.View.Phase == ExpeditionPhase.Retreated, "Retreat publishes its terminal state");
+        var pauseButtons = (List<Button>)Field(typeof(ExpeditionView), "_pauseButtons").GetValue(_view)!;
+        pauseButtons[0].EmitSignal(BaseButton.SignalName.Pressed);
+        var next = Step(0, "retreat-restart");
+        Check(next.View.AttemptId > attempt && next.View.Phase == ExpeditionPhase.March &&
+            Sim.Rewards.Receipts.Count == count, "Restart control returns from retreat with the original receipts");
     }
 
     private static void Commit(object actor, ExpeditionSpatialAction action)
