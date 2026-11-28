@@ -23,6 +23,8 @@ O AnimationPlayer é amostrado pelo tempo lógico. O contato do golpe, tiro e pu
 
 No ensaio, o básico do Alquimista reaproveita o gesto do wrapper de infusão com a janela do tiro, o rótulo de ataque e o feedback de dano.
 
+No fim do prazo de busca de cura, o ensaio revalida o paciente e a âncora atual. Se a pose estacionária já tiver alcance e visão, reserva a própria âncora e mantém o paciente, inclusive com a busca anterior pendente.
+
 Cada avanço devolve os resultados confirmados em sequência. A cena aplica o HP do lote e mantém um cursor por geração. Traços e números usam as posições certificadas no timestamp do impacto, com a altura do contato do ensaio. Os traços duram 250 ms e os números, 650 ms. Resultados recebidos com mais de 250 ms de idade entram no resumo, preservando HP. Erros espaciais podem mostrar o motivo, com delta zero. O checkpoint guarda o cursor, o HP apresentado e os efeitos ativos junto com relógios, eventos, esqueleto, LOD, câmera e geração. A tecla Tab abre uma geração nova.
 
 ## Câmera e LOD

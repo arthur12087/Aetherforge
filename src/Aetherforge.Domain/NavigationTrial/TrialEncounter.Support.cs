@@ -32,6 +32,7 @@ namespace Aetherforge.Domain.NavigationTrial
         {
             if (_impactRegression || _hp[Alchemist] == 0 || _actions[Alchemist].HasValue) return false;
             int previous = _healingPatient;
+            bool revalidated = false;
             int preferred = TimeUs >= _ready[Alchemist] ? Patient() : -1;
             if (preferred < 0)
             {
@@ -44,9 +45,22 @@ namespace Aetherforge.Domain.NavigationTrial
             if (_healSearchUntil >= 0 && TimeUs >= _healSearchUntil &&
                 previous == Patient(_unreachablePatients) && !HasHealingPost(previous))
             {
-                _unreachablePatients |= 1 << previous;
                 _healSearchUntil = -1;
-                Trace(Alchemist, $"HealPostUnavailable patient={previous}");
+                // Movement can open sight before the old search finds a post.
+                // Reserve the already certified anchor before considering a
+                // fallback, even on a deadline between planning rounds.
+                if (CanHealAtAnchor(Alchemist, previous))
+                {
+                    RequestPost(Alchemist, previous, Position(previous).Rounded, "HealPostRevalidated", false);
+                    PublishPost(Alchemist);
+                    _onPost[Alchemist] = _intents[Alchemist].Status == "Reserved";
+                    revalidated = true;
+                }
+                else
+                {
+                    _unreachablePatients |= 1 << previous;
+                    Trace(Alchemist, $"HealPostUnavailable patient={previous}");
+                }
             }
 
             int next = Patient(_unreachablePatients);
@@ -67,7 +81,7 @@ namespace Aetherforge.Domain.NavigationTrial
 
             if (previous != _healingPatient)
                 Trace(Alchemist, $"HealPriority patient={_healingPatient} deadline={_healSearchUntil} basic={_basicReady} heal={_ready[Alchemist]}");
-            return previous != _healingPatient;
+            return revalidated || previous != _healingPatient;
         }
     }
 }

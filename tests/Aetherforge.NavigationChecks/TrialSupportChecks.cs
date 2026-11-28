@@ -115,7 +115,9 @@ internal static class TrialSupportChecks
             "The D/F shoulder blocks the most wounded patient while the second is visible");
         blocked.Advance(799999);
         blocked.PostBudget = 0;
-        blocked.Advance(400001);
+        blocked.Advance(1);
+        var reopened = CheckReopenedHealingPost(blocked.Checkpoint(), check);
+        blocked.Advance(400000);
         check(blocked.HealingPatient == 0 && blocked.HealingSearchUntilUs == 1800000 &&
               blocked.PostStatus(Support) == "PathPending", "Priority healing owns a frontier with zero expansion budget");
         var replay = PauseRestore(blocked, check);
@@ -139,7 +141,48 @@ internal static class TrialSupportChecks
         check(blocked.Fingerprint == replay.Fingerprint && replay.Hp(0) == 30 && replay.Hp(1) == 80 &&
               replay.Impacts.Any(i => i.Kind == TrialActionKind.Infusion && i.Target == 1 && i.Delta == 32),
             "Fallback cures the visible patient once and replays identically");
-        return new { replay.PostTrace, replay.Impacts, replay.HealingPatient, replay.NextSupportBasicUs, replay.NextInfusionUs, occluded = missed };
+        return new { replay.PostTrace, replay.Impacts, replay.HealingPatient, replay.NextSupportBasicUs, replay.NextInfusionUs, occluded = missed, reopened };
+    }
+
+    private static object CheckReopenedHealingPost(TrialEncounter trial, Action<bool, string> check)
+    {
+        var motion = (TrialSimulation)Field(trial, "_movement").GetValue(trial)!;
+        var before = trial.Position(0).Rounded;
+        var opened = new TrialPoint(before.X, before.Z - 200000);
+        check(motion.Grid.Map.Segment(before, opened), "The guard has a certified segment that can reopen sight");
+        motion.PublishPostPath(0, new List<TrialPoint> { before, opened });
+        trial.Advance(999999);
+        check(trial.Position(0).Rounded.Equals(opened) && trial.PostStatus(Support) == "PathPending" &&
+              !TrialFirstContact.FirstSightObstruction(motion.Grid.Map, trial.Position(Support), trial.Position(0)).HasValue,
+            "At deadline minus one the guard is visible but the original cure frontier is pending");
+        var replay = PauseRestore(trial, check);
+        var funded = replay.Checkpoint();
+        funded.PostBudget = 512;
+        var betweenRounds = replay.Checkpoint();
+        Field(betweenRounds, "_healSearchUntil").SetValue(betweenRounds, 1800001L);
+        var noLongerWounded = replay.Checkpoint();
+        ((int[])Field(noLongerWounded, "_hp").GetValue(noLongerWounded)!)[0] = 73;
+
+        trial.Advance(600001);
+        replay.Advance(1);
+        check(replay.HealingPatient == 0 && replay.PostStatus(Support) == "Reserved" && replay.HealingSearchUntilUs == -1 &&
+              replay.Position(Support).SamePosition(trial.Position(Support)),
+            "The deadline reserves the stationary healing post and keeps the guard");
+        replay.Advance(600000);
+        funded.Advance(600001);
+        betweenRounds.Advance(2);
+        noLongerWounded.Advance(1);
+        var pulse = replay.Impacts.Single(i => i.Source == Support);
+        var fundedPulse = funded.Impacts.Single(i => i.Source == Support);
+        check(replay.Fingerprint == trial.Fingerprint && pulse.Target == 0 && pulse.Before == 30 && pulse.After == 72 &&
+              fundedPulse.Equals(pulse) && replay.Hp(1) == 48 && replay.NextSupportBasicUs == 800000 &&
+              !replay.PostTrace.Any(e => e.Contains("HealPostUnavailable patient=0")),
+            "Restore, partitions and restored budget all heal the guard exactly once");
+        check(noLongerWounded.HealingPatient == 1, "Revalidation excludes a patient that has recovered past 72 percent");
+        check(betweenRounds.HealingPatient == 0 && betweenRounds.PostStatus(Support) == "Reserved" &&
+              betweenRounds.PostTrace.Any(e => e.StartsWith("1800001:2:Request") && e.Contains("HealPostRevalidated")),
+            "A deadline between planning rounds can publish the current post");
+        return new { pulse, fundedPulse, replay.PostTrace };
     }
 
     private static object CheckHealRange(TrialSimulation march, Action<bool, string> check)

@@ -236,7 +236,7 @@ namespace Aetherforge.Domain.NavigationTrial
                 }
             }
             if (_terminalUs >= 0) return;
-            bool patientChanged = UpdateHealingPatient();
+            bool refreshSupportAim = UpdateHealingPatient();
             if (_nextDecision == TimeUs)
             {
                 DecidePosts();
@@ -244,7 +244,7 @@ namespace Aetherforge.Domain.NavigationTrial
                 if (Hold.Length > 0) return;
                 for (int i = 0; i < _actions.Length; i++) Aim(i);
             }
-            else if (patientChanged) Aim(Alchemist);
+            else if (refreshSupportAim) Aim(Alchemist);
 
             for (int i = 0; i < _actions.Length; i++)
             {
