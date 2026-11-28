@@ -3,7 +3,8 @@ using System.Collections.Generic;
 
 namespace Aetherforge.Domain;
 
-public enum ExpeditionPhase { March, Combat, Loot, Complete, Defeat, Retreated }
+public enum ExpeditionPhase { March, Combat, Loot, Complete, Defeat, Retreated, FarmComplete }
+public enum ExpeditionRuleset { Legacy, SpatialC2 }
 
 public sealed class ExpeditionEnemy
 {
@@ -29,11 +30,13 @@ public sealed class ExpeditionEvent
     public float Amount { get; }
     public double At { get; }
     public string Message { get; }
+    public ExpeditionSpatialEvent? Spatial { get; }
 
-    internal ExpeditionEvent(int id, string kind, int actor, int target, float amount, double at, string message)
+    internal ExpeditionEvent(int id, string kind, int actor, int target, float amount, double at, string message,
+        ExpeditionSpatialEvent? spatial = null)
     {
         Id = id; Kind = kind; Actor = actor; Target = target;
-        Amount = amount; At = at; Message = message;
+        Amount = amount; At = at; Message = message; Spatial = spatial;
     }
 }
 
@@ -88,9 +91,11 @@ public sealed partial class ExpeditionSimulation
     private bool _paused;
     /// <summary>Legacy adapter; new clients use Execute(SetPaused) for a typed result.</summary>
     public bool Paused { get => _paused; set { Execute(NewRouteCommand(RouteAction.SetPaused,value)); } }
-    public double ShieldCooldown => Math.Max(0, _shieldReadyAt - Elapsed);
-    public double ShieldRemaining => Math.Max(0, _shieldUntil - Elapsed);
-    public double HealCooldown => Math.Max(0, _healReadyAt - Elapsed);
+    public double ShieldCooldown => _spatial != null ? SpatialSeconds(_spatial.ShieldReady) : Math.Max(0, _shieldReadyAt - Elapsed);
+    public double ShieldRemaining => _spatial != null ? SpatialSeconds(_spatial.ShieldEnds) : Math.Max(0, _shieldUntil - Elapsed);
+    public double HealCooldown => _spatial != null ? SpatialSeconds(_spatial.HealReady) : Math.Max(0, _healReadyAt - Elapsed);
+
+    private double SpatialSeconds(long deadline) => (double)Math.Max(0, deadline - _spatial!.Now) / UsPerSecond;
     public string LastEvent { get; private set; } = "";
 
     /// <summary>Attack cadence used by this local route, in simulation seconds.</summary>
@@ -107,10 +112,16 @@ public sealed partial class ExpeditionSimulation
         _eventView = _events.AsReadOnly();
     }
 
-    public ExpeditionSimulation(uint rewardSeed = ExpeditionRewards.DefaultSeed, IExpeditionCheckpointSink? checkpointSink=null) : this(true)
+    public ExpeditionSimulation(uint rewardSeed = ExpeditionRewards.DefaultSeed, IExpeditionCheckpointSink? checkpointSink=null)
+        : this(ExpeditionRuleset.Legacy, rewardSeed, checkpointSink) { }
+
+    public ExpeditionSimulation(ExpeditionRuleset ruleset, uint rewardSeed,
+        IExpeditionCheckpointSink? checkpointSink = null) : this(true)
     {
-        Rewards=new ExpeditionRewards(rewardSeed);
-        _checkpointSink=checkpointSink ?? VolatileExpeditionCheckpointSink.Instance;
+        if (!Enum.IsDefined(typeof(ExpeditionRuleset), ruleset)) throw new ArgumentOutOfRangeException(nameof(ruleset));
+        Ruleset = ruleset;
+        Rewards = new ExpeditionRewards(rewardSeed);
+        _checkpointSink = checkpointSink ?? VolatileExpeditionCheckpointSink.Instance;
         ResetCore();
         ObserveLegacyParty();
     }
@@ -124,6 +135,7 @@ public sealed partial class ExpeditionSimulation
         Party.Clear();
         Party.AddRange(StarterParty.Create());
         Rewards.Reset();
+        if (Ruleset == ExpeditionRuleset.SpatialC2) _spatial = new SpatialState();
         RestartCore();
     }
 
@@ -132,18 +144,27 @@ public sealed partial class ExpeditionSimulation
 
     private void RestartCore()
     {
+        if (_spatial != null) _spatial.ResetSeries();
+        BeginAttempt(0);
+    }
+
+    private void BeginAttempt(int startStage)
+    {
         AttemptId=checked(AttemptId+1);
         Management=ExpeditionManagement.None;
         foreach (var member in Party) member.Health=member.MaxHealth;
         Rewards.BeginAttempt();
         _events.Clear();
         _nextEventId = 0;
-        StageIndex = Victories = 0;
+        StageIndex = startStage;
+        Victories = 0;
         Elapsed = Distance = _phaseBeganAt = _phaseEndsAt = 0;
         _shieldUntil = _shieldReadyAt = _healReadyAt = 0;
         _paused = false;
         Array.Clear(_heroNext, 0, _heroNext.Length);
+        _spatial?.BeginAttempt(startStage);
         BeginMarch();
+        if (_spatial != null) EmitSpatial("AttemptStarted", reason: "BeginAttempt");
     }
 
     /// <exception cref="ArgumentOutOfRangeException">Delta must be finite and nonnegative, even while paused.</exception>
@@ -184,15 +205,15 @@ public sealed partial class ExpeditionSimulation
 
     public bool ActivateShield()
     {
+        if (_spatial != null)
+            return TryActivateShield(new ShieldCommand(Guid.NewGuid().ToString("N"), SessionId, AttemptId)).Outcome == CommandOutcome.Applied;
         EnterMutation();
         try
         {
             if (Paused || Phase != ExpeditionPhase.Combat || Party[0].Health <= 0 || ShieldCooldown > 0) return false;
-            var candidate=CloneState();
-            candidate._shieldUntil = Elapsed + ShieldDuration;
-            candidate._shieldReadyAt = Elapsed + ShieldRecharge;
-            candidate.StateRevision=checked(StateRevision+1);
-            candidate.Emit("shield", 0, 0, 0, "Escudo de pressão: 65% de mitigação por 4s");
+            var candidate = CloneState();
+            if (candidate.ApplyManualShield() != ExpeditionCode.Applied) return false;
+            candidate.StateRevision = checked(StateRevision + 1);
             return Publish(candidate);
         }
         finally { ExitMutation(); }
@@ -200,7 +221,8 @@ public sealed partial class ExpeditionSimulation
 
     public void Retreat() => Execute(NewRouteCommand(RouteAction.Retreat));
 
-    private bool Terminal => Phase == ExpeditionPhase.Complete || Phase == ExpeditionPhase.Defeat || Phase == ExpeditionPhase.Retreated;
+    private bool Terminal => Phase == ExpeditionPhase.Complete || Phase == ExpeditionPhase.Defeat ||
+        Phase == ExpeditionPhase.Retreated || Phase == ExpeditionPhase.FarmComplete;
 
     private void BeginMarch()
     {
@@ -209,6 +231,7 @@ public sealed partial class ExpeditionSimulation
         SpawnEncounter();
         ChangePhase(ExpeditionPhase.March, "Marcha: " + StageName);
         _phaseEndsAt = Elapsed + Legs[StageIndex] / Speed;
+        if (_spatial != null) BeginSpatialMarch();
     }
 
     private void SpawnEncounter()
@@ -254,27 +277,9 @@ public sealed partial class ExpeditionSimulation
         }
         if (FirstLivingEnemy() < 0)
         {
-            Victories=checked(Victories+1);
-            var reward=Rewards.CreditVictory(StageIndex, Party, AttemptId);
-            if (reward?.Drop!=null) InventoryRevision=checked(InventoryRevision+1);
-            if (reward != null)
-            {
-                bool sameExperience=true;
-                for (int i=1; i<Party.Count; i++)
-                    if (reward.ExperienceGranted[i]!=reward.ExperienceGranted[0]) sameExperience=false;
-                string experienceText=sameExperience ? reward.ExperienceGranted[0]+" XP por integrante" : "XP distribuída conforme o limite de cada integrante";
-                Emit("reward", 0, 0, reward.Coins, $"Vitória: {experienceText} · {reward.Coins} moedas · {reward.Scrap} sucatas");
-                for (int i=0; i<Party.Count; i++)
-                    if (reward.LevelsGained[i]>0) Emit("level", i, i, Party[i].Progression.Level, Party[i].Name+" alcançou o nível "+Party[i].Progression.Level);
-                if (reward.Drop != null) Emit("drop", 0, 0, 1, "Obtido: "+reward.Drop.Name);
-            }
+            CreditStageVictory();
             if (StageIndex == 4) ChangePhase(ExpeditionPhase.Complete, "Rota concluída; cinco encontros vencidos");
-            else
-            {
-                ChangePhase(ExpeditionPhase.Loot, "Encontro vencido; ganhos da sessão recebidos · descanso de 2s");
-                _phaseEndsAt = Elapsed + 2;
-                if (Management==ExpeditionManagement.Requested) Management=ExpeditionManagement.Active;
-            }
+            else BeginLoot();
             return;
         }
 
@@ -310,6 +315,29 @@ public sealed partial class ExpeditionSimulation
             Heal(target, CurrentInfusionAmount, "Infusão Etérea");
             _healReadyAt = Elapsed + InfusionRecharge;
         }
+    }
+
+    private void CreditStageVictory()
+    {
+        var reward = Rewards.CreditVictory(StageIndex, Party, AttemptId);
+        if (reward == null) return;
+        Victories = checked(Victories + 1);
+        if (reward.Drop != null) InventoryRevision = checked(InventoryRevision + 1);
+        bool sameExperience = true;
+        for (int i = 1; i < Party.Count; i++)
+            if (reward.ExperienceGranted[i] != reward.ExperienceGranted[0]) sameExperience = false;
+        string experienceText = sameExperience ? reward.ExperienceGranted[0]+" XP por integrante" : "XP distribuída conforme o limite de cada integrante";
+        Emit("reward", 0, 0, reward.Coins, $"Vitória: {experienceText} · {reward.Coins} moedas · {reward.Scrap} sucatas");
+        for (int i = 0; i < Party.Count; i++)
+            if (reward.LevelsGained[i] > 0) Emit("level", i, i, Party[i].Progression.Level, Party[i].Name+" alcançou o nível "+Party[i].Progression.Level);
+        if (reward.Drop != null) Emit("drop", 0, 0, 1, "Obtido: "+reward.Drop.Name);
+    }
+
+    private void BeginLoot()
+    {
+        ChangePhase(ExpeditionPhase.Loot, "Encontro vencido; ganhos da sessão recebidos · descanso de 2s");
+        _phaseEndsAt = Elapsed + 2;
+        if (Management == ExpeditionManagement.Requested) Management = ExpeditionManagement.Active;
     }
 
     private bool NeedsHealing()
@@ -364,12 +392,12 @@ public sealed partial class ExpeditionSimulation
         Emit("phase", 0, 0, 0, message);
     }
 
-    private void Emit(string kind, int actor, int target, float amount, string message)
+    private void Emit(string kind, int actor, int target, float amount, string message, ExpeditionSpatialEvent? spatial = null)
     {
         LastEvent = message;
         if (_events.Count == EventLimit) _events.RemoveAt(0);
         _nextEventId=checked(_nextEventId+1);
-        _events.Add(new ExpeditionEvent(_nextEventId, kind, actor, target, amount, Elapsed, message));
+        _events.Add(new ExpeditionEvent(_nextEventId, kind, actor, target, amount, Elapsed, message, spatial));
     }
 
     private static float Armor(string kind) => kind == "sentry" ? 4 : kind == "foreman" ? 3 : kind == "scavenger" ? 1 : 0;

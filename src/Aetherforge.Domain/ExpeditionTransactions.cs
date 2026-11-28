@@ -13,7 +13,8 @@ public sealed partial class ExpeditionSimulation
     public long InventoryRevision { get; private set; }
     public ExpeditionManagement Management { get; private set; }
     public bool IsTerminal => Terminal;
-    public double PhaseRemaining => Terminal ? 0 : Math.Max(0,_phaseEndsAt-Elapsed);
+    public double PhaseRemaining => Terminal || _spatial != null && Phase != ExpeditionPhase.Loot ? 0 :
+        _spatial != null ? SpatialSeconds(_spatial.LootUntil) : Math.Max(0,_phaseEndsAt-Elapsed);
     private Dictionary<string,ExpeditionOperationReceipt> _operations = new Dictionary<string,ExpeditionOperationReceipt>(StringComparer.Ordinal);
     private IExpeditionCheckpointSink _checkpointSink = VolatileExpeditionCheckpointSink.Instance;
     private int _mutationGate;
@@ -88,6 +89,8 @@ public sealed partial class ExpeditionSimulation
 
     public CommandResult Execute(EquipmentCommand command) => ExecuteCommand(command);
     public CommandResult Execute(RouteCommand command) => ExecuteCommand(command);
+    public CommandResult Execute(ContinuationCommand command) => ExecuteCommand(command);
+    public CommandResult TryActivateShield(ShieldCommand command) => ExecuteCommand(command);
     private CommandResult ExecuteCommand(ExpeditionCommand command)
     {
         EnterMutation();
@@ -124,12 +127,15 @@ public sealed partial class ExpeditionSimulation
                     }
                 }
                 else if (command is RouteCommand route) code=candidate.ApplyRoute(route);
+                else if (command is ShieldCommand) code=candidate.ApplyManualShield();
+                else if (command is ContinuationCommand continuation) code=candidate.ApplyContinuation(continuation);
                 else code=ExpeditionCode.InvalidCommand;
                 if (code!=ExpeditionCode.Applied)
                     return Result(code==ExpeditionCode.NoChange ? CommandOutcome.NoChange : CommandOutcome.Rejected,code);
                 // A reset starts a distinct revision/receipt namespace.
                 candidate.StateRevision=command is RouteCommand reset && reset.Action==RouteAction.ResetSession ? 0 : checked(StateRevision+1);
-                var receipt=new ExpeditionOperationReceipt(command,candidate.StateRevision,old,equipped,recovered);
+                var receipt=new ExpeditionOperationReceipt(command,candidate.StateRevision,old,equipped,recovered,
+                    command is ShieldCommand ? candidate.ReadSpatialShield() : null);
                 if (candidate.SessionId==SessionId) candidate._operations.Add(operation,receipt);
                 candidate.ValidateState();
                 if (!Publish(candidate)) return Result(CommandOutcome.Rejected,ExpeditionCode.CheckpointFailed);
@@ -157,12 +163,26 @@ public sealed partial class ExpeditionSimulation
             case RouteAction.SetPaused:
                 if (Management==ExpeditionManagement.Active) return ExpeditionCode.ManagementActive;
                 if (_paused==command.Paused) return ExpeditionCode.NoChange;
-                _paused=command.Paused; break;
+                _paused=command.Paused;
+                if (_spatial != null)
+                {
+                    if (_paused) _spatial.Carry = 0;
+                    EmitSpatial("PauseChanged", reason: _paused ? "Paused" : "Resumed");
+                }
+                break;
             case RouteAction.Retreat:
                 if (Terminal) return ExpeditionCode.NoChange;
-                ChangePhase(ExpeditionPhase.Retreated,"Equipe recuou; ganhos anteriores preservados"); break;
+                if (_spatial != null)
+                {
+                    CancelSpatialActions("Retreat");
+                    _spatial.Carry = 0;
+                    FinishSpatialTerminal(ExpeditionPhase.Retreated);
+                }
+                else ChangePhase(ExpeditionPhase.Retreated,"Equipe recuou; ganhos anteriores preservados");
+                break;
             case RouteAction.RestartRoute: RestartCore(); break;
             case RouteAction.ResetSession: ResetCore(); break;
+            case RouteAction.ResumeNavigation: return ResumeSpatialNavigation();
             default: return ExpeditionCode.InvalidCommand;
         }
         return ExpeditionCode.Applied;
@@ -174,6 +194,7 @@ public sealed partial class ExpeditionSimulation
         EnterMutation();
         try
         {
+            if (_spatial != null) return AdvanceSpatial(delta, null);
             double start=Elapsed, until=Elapsed+delta;
             var events=new List<ExpeditionEvent>();
             bool failed=false;
@@ -222,9 +243,9 @@ public sealed partial class ExpeditionSimulation
         if (!Finite(Distance) || !Finite(EncounterAt) || !Finite(_phaseBeganAt) || !Finite(_phaseEndsAt) || !Finite(_marchFrom) ||
             !Finite(_shieldUntil) || !Finite(_shieldReadyAt) || !Finite(_healReadyAt) ||
             _heroNext.Any(t=>!Finite(t)) || _enemyNext.Any(t=>!Finite(t)) || _enemySwings.Any(n=>n<0) || _nextEventId<0 ||
-            (Phase==ExpeditionPhase.Complete && (StageIndex!=4 || Victories!=5)) ||
+            (Ruleset == ExpeditionRuleset.Legacy && ((Phase==ExpeditionPhase.Complete && (StageIndex!=4 || Victories!=5)) ||
             (Phase==ExpeditionPhase.Loot && Victories!=StageIndex+1) ||
-            ((Phase==ExpeditionPhase.Combat || Phase==ExpeditionPhase.March) && Victories!=StageIndex))
+            ((Phase==ExpeditionPhase.Combat || Phase==ExpeditionPhase.March) && Victories!=StageIndex))))
             throw new InvalidOperationException("Invalid scheduler state.");
         foreach (var enemy in _enemies)
             if (!Finite(enemy.Health) || !Finite(enemy.MaxHealth) || enemy.MaxHealth<=0 || enemy.Health>enemy.MaxHealth)
@@ -238,6 +259,9 @@ public sealed partial class ExpeditionSimulation
                 member.Progression.Level<1 || member.Progression.Level>20)
                 throw new InvalidOperationException("Invalid party state.");
         }
+        if ((Ruleset == ExpeditionRuleset.SpatialC2) != (_spatial != null))
+            throw new InvalidOperationException("Invalid expedition ruleset.");
+        if (_spatial != null) ValidateSpatialState();
     }
 
     internal ExpeditionSimulation CloneState()
@@ -264,5 +288,7 @@ public sealed partial class ExpeditionSimulation
         else Party=source.Party.Select(p=>p.Clone()).ToList();
         Rewards=source.Rewards.Clone();
         _operations=new Dictionary<string,ExpeditionOperationReceipt>(source._operations,StringComparer.Ordinal);
+        Ruleset = source.Ruleset;
+        _spatial = source._spatial?.Clone();
     }
 }

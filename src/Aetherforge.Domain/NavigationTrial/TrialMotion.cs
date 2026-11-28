@@ -45,7 +45,10 @@ namespace Aetherforge.Domain.NavigationTrial
     public sealed class TrialActor
     {
         private const long SpeedMicrometresPerSecond = 2800000;
+        internal long Speed = SpeedMicrometresPerSecond;
         internal static readonly TrialFraction RecoveryProgressThresholdUs = new TrialFraction(100000L * 1000000, SpeedMicrometresPerSecond);
+        internal TrialFraction ProgressThresholdUs => Speed == SpeedMicrometresPerSecond
+            ? RecoveryProgressThresholdUs : new TrialFraction(100000L * 1000000, Speed);
         public int Id;
         public List<TrialPoint> Route=new List<TrialPoint>();
         public int Index=1;
@@ -60,7 +63,7 @@ namespace Aetherforge.Domain.NavigationTrial
         internal bool Removed;
         public TrialSearch? Search;
         public bool Arrived => Removed || Route.Count>0 && Index>=Route.Count && !ReplanTail;
-        private TrialFraction TravelUs => new TrialFraction(TrialPoint.Length(Route[Index-1],Route[Index])*1000000, SpeedMicrometresPerSecond);
+        private TrialFraction TravelUs => new TrialFraction(TrialPoint.Length(Route[Index-1],Route[Index])*1000000, Speed);
         public long Duration => Route.Count>Index ? TravelUs.Ceiling() : 0;
         public TrialRational At(long extra=0)
         {
@@ -109,7 +112,7 @@ namespace Aetherforge.Domain.NavigationTrial
                 // Count only the analytically travelled part of this segment.
                 var remaining = TravelUs - SegmentUs;
                 RecoveryProgressUs += remaining < us ? remaining : us;
-                if (RecoveryProgressUs >= RecoveryProgressThresholdUs)
+                if (RecoveryProgressUs >= ProgressThresholdUs)
                 {
                     Recovery = 0;
                     RecoveryProgressUs = 0;
@@ -173,7 +176,7 @@ namespace Aetherforge.Domain.NavigationTrial
         public int Phase { get; private set; }
         public bool Paused { get; set; }
         public string Hold { get; private set; }="";
-        public bool Complete => Phase>=_stops.Length;
+        public bool Complete => Phase>=_finishPhase;
         public List<int> Reservations { get; private set; }=new List<int>();
         public int ReservationDirection { get; private set; }
         // Measured pilot calibration within C2's <=8192 expansion ceiling.
@@ -191,6 +194,8 @@ namespace Aetherforge.Domain.NavigationTrial
         private TrialPoint[] _stops;
         private bool _regroupRequested,_regrouping,_resumeAfterRegroup;
         private bool _postMovement;
+        private int _finishPhase = 10;
+        private bool _expeditionLeg;
         private long _regroupUs;
         private TrialPoint[] _originalGoals=Array.Empty<TrialPoint>();
         private static readonly TrialPoint[] NorthStops = CreateStops(20.8m), SouthStops = CreateStops(6m);
@@ -228,6 +233,47 @@ namespace Aetherforge.Domain.NavigationTrial
             for(int i=0;i<3;i++)for(int j=0;j<3;j++)_pairBounds[i,j]=i==j?0:long.MaxValue;
             Request();
         }
+
+        internal static TrialSimulation ExpeditionLeg(TrialGrid grid, int stage, TrialBranch branch,
+            TrialActor[]? survivors, int livingMask, bool returnToRally)
+        {
+            int start = returnToRally ? ExpeditionStops[stage] - 1 : stage == 0 ? 0 : ExpeditionStops[stage - 1];
+            var sim = new TrialSimulation(grid, branch)
+            {
+                Phase = start,
+                _finishPhase = ExpeditionStops[stage],
+                _expeditionLeg = true,
+                MacroSelection = stage == 2 && !returnToRally ? new TrialMacroSearch(25600000, 28000000, reserveRally: true) : null
+            };
+            foreach (var actor in sim.Actors)
+            {
+                int id = actor.Id;
+                if (survivors != null)
+                {
+                    var source = survivors[id];
+                    actor.Anchor = source.Anchor;
+                    actor.SegmentUs = source.SegmentUs;
+                    actor.Index = source.Index;
+                    actor.Route = new List<TrialPoint>(source.Route);
+                    actor.Heading = source.Heading;
+                }
+                else if (start > 0) actor.Anchor = GoalAt(branch, start - 1, id);
+                actor.SafeAnchor = actor.Goal = actor.Anchor;
+                actor.Search = null;
+                actor.Speed = 2400000;
+                actor.Removed = (livingMask & (1 << id)) == 0;
+                if (actor.Removed)
+                {
+                    actor.Goal = actor.Route.Count > 0 ? actor.Route[actor.Route.Count - 1] : actor.Anchor;
+                    actor.State = "Withdrawn";
+                }
+            }
+            sim.Request();
+            return sim;
+        }
+
+        private static readonly int[] ExpeditionStops = { 1, 2, 8, 9, 10 };
+
         private void Request()
         {
             if(Complete)return;
@@ -236,7 +282,18 @@ namespace Aetherforge.Domain.NavigationTrial
             foreach(var a in Actors)
             {
                 if(a.Removed)continue;
-                a.Search=new TrialSearch(Grid,a.Anchor,a.Goal,Branch,NextRequest(a),Actors.Where(b=>b.Id<a.Id).Select(b=>b.Goal).ToArray());
+                if (_expeditionLeg && a.SegmentUs > 0)
+                {
+                    // Retain the current segment when leaving a combat post.
+                    // Search starts from its endpoint, keeping the exact pose.
+                    var next = a.Route[a.Index];
+                    SetNorthRoute(a, new List<TrialPoint> { a.Anchor, next }, a.SegmentUs);
+                    a.Goal = GoalAt(Branch, Phase, a.Id);
+                    Replan(a, next);
+                    a.ReplanTail = true;
+                    continue;
+                }
+                a.Search=new TrialSearch(Grid,a.Anchor,a.Goal,Branch,NextRequest(a),ReservedMarchGoals(a));
                 a.Route.Clear();a.Index=1;a.SegmentUs=0;a.PendingSince=TimeUs;a.State="PathPending";
             }
         }
@@ -268,7 +325,7 @@ namespace Aetherforge.Domain.NavigationTrial
                 }
             }
             // Preserve the existing terminal residue diagnostic (R71-1).
-            _inputUs = Complete ? end - TimeUs : 0;
+            _inputUs = Complete && !_expeditionLeg ? end - TimeUs : 0;
         }
 
         private bool PrepareTick()
@@ -465,7 +522,16 @@ namespace Aetherforge.Domain.NavigationTrial
         }
         private void Replan(TrialActor a,TrialPoint from)
         {
-            a.Search=new TrialSearch(Grid,from,a.Goal,Branch,NextRequest(a),Actors.Where(b=>b.Id<a.Id).Select(b=>b.Goal).ToArray());a.PendingSince=TimeUs;
+            a.Search=new TrialSearch(Grid,from,a.Goal,Branch,NextRequest(a),ReservedMarchGoals(a));a.PendingSince=TimeUs;
+        }
+
+        private TrialPoint[] ReservedMarchGoals(TrialActor actor)
+        {
+            // In the open rooms, all final rally posts must stay traversable
+            // even when a rear role reaches its post before the guard.
+            bool rally = _expeditionLeg && (Phase < 3 || Phase > 6);
+            return Actors.Where(other => rally ? other != actor && !other.Removed : other.Id < actor.Id)
+                .Select(other => other.Goal).ToArray();
         }
         private static void RequireRequestCapacity(TrialActor a)
         {if(a.RequestKey>=long.MaxValue-1)throw new InvalidOperationException("Navigation request identity exhausted");}
@@ -513,7 +579,7 @@ namespace Aetherforge.Domain.NavigationTrial
             Require(Enum.IsDefined(typeof(TrialBranch),Branch)&&MapGeneration>0&&TimeUs>=0&&TimeUs==_clockWitnessUs&&_inputUs>=0&&(_inputUs==0||Complete));
             Require(Hold==""||Hold=="NavigationBlocked"||Hold=="NavigationBudgetExceeded");
             Require(Hold.Length==0||_inputUs==0);
-            Require(Phase>=0&&Phase<=_stops.Length&&_stops.Length==10&&_stops.All(Point));
+            Require(Phase>=0&&Phase<=_finishPhase&&_finishPhase<=_stops.Length&&_stops.Length==10&&_stops.All(Point));
             Require(Actors.Length==3&&_cursor>=0&&_cursor<3&&Budget>=0&&Budget<=8192&&DelayedActor>=-1&&DelayedActor<3&&DelayUntilUs>=0);
             Require(_pairBounds.GetLength(0)==3&&_pairBounds.GetLength(1)==3);
             Require(_pairCertificates.GetLength(0)==3&&_pairCertificates.GetLength(1)==3);
@@ -550,8 +616,9 @@ namespace Aetherforge.Domain.NavigationTrial
             for(int i=0;i<3;i++)
             {
                 var a=Actors[i];
+                Require(a.Speed == (_expeditionLeg ? 2400000 : 2800000));
                 Require(a.Id==i&&a.RequestKey>0&&a.RequestKey<long.MaxValue&&a.PendingSince>=0&&a.PendingSince<=TimeUs&&a.BlockedUs>=0&&a.WaitUs>=0&&a.Recovery>=0&&a.Recovery<=3);
-                Require(a.RecoveryProgressUs>=0 && a.RecoveryProgressUs<TrialActor.RecoveryProgressThresholdUs &&
+                Require(a.RecoveryProgressUs>=0 && a.RecoveryProgressUs<a.ProgressThresholdUs &&
                     (a.Recovery>0 || a.Retrying || a.RecoveryProgressUs.CompareTo(0)==0));
                 Require(a.State=="PathPending"||a.State=="Moving"||a.State=="Arrived"||a.State=="RecoveryBacktrack"||a.State=="LeashReturned"||
                     a.State=="RequestCancelled"||a.State=="NoPath"||a.State=="LeashWitness"||a.State=="ControlledDelay"||a.State=="Blocked"||

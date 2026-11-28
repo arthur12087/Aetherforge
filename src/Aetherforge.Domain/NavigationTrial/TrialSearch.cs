@@ -13,8 +13,10 @@ namespace Aetherforge.Domain.NavigationTrial
     {
         private const int FirstLeg = 3, LastLeg = 7;
         private readonly TrialBranch _preferred;
+        private readonly bool _reserveRally;
         private long[] _requestKeys = Array.Empty<long>();
-        private TrialSearch[] _probes = Array.Empty<TrialSearch>();
+        private TrialSearch?[] _probes = Array.Empty<TrialSearch>();
+        private int _withdrawnMask;
         private int _cursor;
         private long _pendingSince;
         private long[] _costs = new long[3];
@@ -29,31 +31,36 @@ namespace Aetherforge.Domain.NavigationTrial
         public string NorthFailure { get; private set; } = "";
         public string SouthFailure { get; private set; } = "";
         public int CancelledBatches { get; private set; }
-        public int PendingCount => _probes.Count(probe => probe.Status == TrialSearchStatus.Pending);
+        public int PendingCount => _probes.Count(probe => probe?.Status == TrialSearchStatus.Pending);
         public string Reason => Choice.HasValue
             ? Choice != _preferred ? "PreferredUnavailable" : NorthCost == SouthCost ? "NorthTieBreak" : "LowerReferenceCost"
             : NorthFailure.Length > 0 && SouthFailure.Length > 0 ? "BothUnavailable" : StartedUs.HasValue ? "Checking" : "AwaitingJ0";
         public long[] PathCosts() => Choice.HasValue ? (long[])_costs.Clone() : Array.Empty<long>();
         internal bool Ready => Leg > LastLeg;
 
-        internal TrialMacroSearch(long northCost, long southCost)
+        internal TrialMacroSearch(long northCost, long southCost, bool reserveRally = false)
         {
             if (northCost <= 0) throw new ArgumentOutOfRangeException(nameof(northCost));
             if (southCost <= 0) throw new ArgumentOutOfRangeException(nameof(southCost));
             NorthCost = northCost;
             SouthCost = southCost;
             Candidate = _preferred = northCost <= southCost ? TrialBranch.North : TrialBranch.South;
+            _reserveRally = reserveRally;
         }
 
         internal void Begin(long now, TrialActor[] actors)
         {
             StartedUs = now;
             _requestKeys = actors.Select(actor => actor.RequestKey).ToArray();
+            _withdrawnMask = WithdrawnMask(actors);
         }
+
+        private static int WithdrawnMask(TrialActor[] actors)
+            => actors.Where(actor => actor.Removed).Sum(actor => 1 << actor.Id);
 
         private bool RequestsMatch(TrialActor[] actors)
         {
-            if (_requestKeys.Length != actors.Length) return false;
+            if (_requestKeys.Length != actors.Length || _withdrawnMask != WithdrawnMask(actors)) return false;
             for (int i = 0; i < actors.Length; i++)
                 if (_requestKeys[i] != actors[i].RequestKey) return false;
             return true;
@@ -64,6 +71,7 @@ namespace Aetherforge.Domain.NavigationTrial
             if (RequestsMatch(actors)) return;
             // All legs and both branch outcomes belong to the same set of requests.
             _requestKeys = actors.Select(actor => actor.RequestKey).ToArray();
+            _withdrawnMask = WithdrawnMask(actors);
             _probes = Array.Empty<TrialSearch>();
             _cursor = 0;
             _pendingSince = now;
@@ -83,25 +91,29 @@ namespace Aetherforge.Domain.NavigationTrial
 
         internal void Resume(long now) => _pendingSince = now;
 
+        private IEnumerable<TrialPoint> ReservedGoals(TrialActor[] actors, int id) => actors
+            .Where(actor => !actor.Removed && (_reserveRally && Leg == LastLeg ? actor.Id != id : actor.Id < id))
+            .Select(actor => TrialSimulation.GoalAt(Candidate, Leg, actor.Id));
+
         internal (int Expansions, string Hold) Advance(TrialGrid grid, TrialActor[] actors, long now, int budget)
         {
             if (_probes.Length == 0)
             {
                 var goals = actors.Select(actor => TrialSimulation.GoalAt(Candidate, Leg, actor.Id)).ToArray();
-                _probes = actors.Select(actor => new TrialSearch(grid,
+                _probes = actors.Select(actor => actor.Removed ? null : new TrialSearch(grid,
                     Leg == FirstLeg ? actor.Anchor : TrialSimulation.GoalAt(Candidate, Leg - 1, actor.Id),
-                    goals[actor.Id], Candidate, _requestKeys[actor.Id], goals.Take(actor.Id).ToArray())).ToArray();
+                    goals[actor.Id], Candidate, _requestKeys[actor.Id], ReservedGoals(actors, actor.Id).ToArray())).ToArray();
                 _pendingSince = now;
             }
 
             int expansions = 0, idle = 0;
-            int failure = Array.FindIndex(_probes, probe => probe.Status == TrialSearchStatus.NoPath);
+            int failure = Array.FindIndex(_probes, probe => probe?.Status == TrialSearchStatus.NoPath);
             while (failure < 0 && expansions < budget && idle < _probes.Length)
             {
                 int index = _cursor;
                 var probe = _probes[index];
                 _cursor = (_cursor + 1) % _probes.Length;
-                if (probe.Status != TrialSearchStatus.Pending)
+                if (probe?.Status != TrialSearchStatus.Pending)
                 {
                     idle++;
                     continue;
@@ -125,7 +137,7 @@ namespace Aetherforge.Domain.NavigationTrial
             }
             else if (PendingCount == 0)
             {
-                for (int i = 0; i < _probes.Length; i++) _costs[i] += _probes[i].Cost;
+                for (int i = 0; i < _probes.Length; i++) _costs[i] += _probes[i]?.Cost ?? 0;
                 Leg++;
                 _probes = Array.Empty<TrialSearch>();
             }
@@ -141,7 +153,7 @@ namespace Aetherforge.Domain.NavigationTrial
             var copy = (TrialMacroSearch)MemberwiseClone();
             copy._requestKeys = (long[])_requestKeys.Clone();
             copy._costs = (long[])_costs.Clone();
-            copy._probes = _probes.Select(probe => probe.Clone()).ToArray();
+            copy._probes = _probes.Select(probe => probe?.Clone()).ToArray();
             return copy;
         }
 
@@ -166,7 +178,8 @@ namespace Aetherforge.Domain.NavigationTrial
                 (!alternateFailed || preferredFailed && !Choice.HasValue && hold == "NavigationBlocked"));
             if (!StartedUs.HasValue || Choice.HasValue) Require(_probes.Length == 0);
             if (phase == FirstLeg && !Choice.HasValue)
-                Require(RequestsMatch(actors) && reservationCount == 0 && actors.All(actor => actor.Arrived && actor.Search == null &&
+                Require(RequestsMatch(actors) && reservationCount == 0 && actors.All(actor => actor.Removed ||
+                    actor.Arrived && actor.Search == null &&
                     actor.Anchor.Equals(TrialSimulation.GoalAt(TrialBranch.North, FirstLeg - 1, actor.Id))));
             if (hold == "NavigationBudgetExceeded" && phase == FirstLeg && !Choice.HasValue) Require(PendingCount > 0);
             if (_probes.Length == 0) return;
@@ -174,9 +187,11 @@ namespace Aetherforge.Domain.NavigationTrial
             for (int i = 0; i < _probes.Length; i++)
             {
                 var probe = _probes[i];
+                Require((probe == null) == actors[i].Removed);
+                if (probe == null) continue;
                 var from = Leg == FirstLeg ? actors[i].Anchor : TrialSimulation.GoalAt(Candidate, Leg - 1, i);
                 Require(probe.Start.Equals(from) && probe.Status != TrialSearchStatus.NoPath &&
-                    probe.HasReservedGoals(Enumerable.Range(0, i).Select(id => TrialSimulation.GoalAt(Candidate, Leg, id))));
+                    probe.HasReservedGoals(ReservedGoals(actors, i)));
                 probe.Validate(grid, Candidate, _requestKeys[i], TrialSimulation.GoalAt(Candidate, Leg, i));
             }
         }
@@ -184,7 +199,7 @@ namespace Aetherforge.Domain.NavigationTrial
         internal string Fingerprint =>
             $"{NorthCost}:{SouthCost}:{Candidate}:{Choice}:{Leg}:{StartedUs}:{CommittedUs}:{NorthFailure}:{SouthFailure}:" +
             $"{CancelledBatches}:{_cursor}:{_pendingSince}:{string.Join(",", _requestKeys)}:{string.Join(",", _costs)}:" +
-            string.Join("|", _probes.Select(probe => probe.Fingerprint));
+            string.Join("|", _probes.Select(probe => probe?.Fingerprint ?? "-"));
     }
 
     public sealed class TrialGrid

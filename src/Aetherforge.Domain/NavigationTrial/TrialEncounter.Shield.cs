@@ -149,8 +149,7 @@ namespace Aetherforge.Domain.NavigationTrial
             }
         }
 
-        public bool ShieldCovers(long timestampUs) =>
-            ShieldAtUs >= 0 && timestampUs >= ShieldAtUs && timestampUs < ShieldExpiresUs;
+        public bool ShieldCovers(long timestampUs) => SpatialCombatRules.Covers(ShieldAtUs, timestampUs);
 
         public bool TryShield()
         {
@@ -282,15 +281,7 @@ namespace Aetherforge.Domain.NavigationTrial
             bool lowHp = _hp[0] * 100 <= _maximum[0] * 35;
             long lethalAt = PredictedLethalImpactInWindow(checked(TimeUs + AutoShieldLeadUs));
             bool lethalSoon = lethalAt >= 0;
-            if (!lowHp && !lethalSoon) return;
-
-            if (ShieldReservedForHeavy)
-            {
-                long scheduledHeal = ScheduledGuardHealImpactUs;
-                // A strictly earlier heal gives us another boundary to reconsider.
-                // For a tie, the lethal forecast already accounts for the heal.
-                if (!lethalSoon || lethalAt > scheduledHeal) return;
-            }
+            if (!SpatialCombatRules.SpendEmergency(lowHp, lethalAt, ShieldReservedForHeavy, ScheduledGuardHealImpactUs)) return;
 
             string cause = lethalSoon ? $"lethal-{lethalAt}" : $"hp-{_hp[0]}";
             string emergencyKey = $"{Generation}:{TimeUs}:{cause}";

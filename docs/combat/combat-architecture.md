@@ -404,6 +404,17 @@ API/Persistence/IntegrationStore, saves `data/`, cena multiplayer, economia/loot
 
 Sequência sugerida dentro de C3: importar contratos/fixtures → geometria+navegação+câmera sem dano, provar N/S e gargalo → timeline/ação+snapshot/rollback → escudo/suporte/continuidade e equipamento → lote visual/legado desligado → handoff C4/C5. Um ensaio pode revelar necessidade de ajuste de representação/orçamento; registrar revisão do contrato antes de expandir. Não entregar cena "bonita" como substituto dos gates.
 
+### 12.1 Entrada de domínio do ruleset espacial da expedição
+
+`new ExpeditionSimulation(ExpeditionRuleset.SpatialC2, seed, sink)` seleciona `fornalha-c1/c2.1`. O construtor de legado mantém a rota `v19-equipment-1`. A seleção é por sessão e acompanha o checkpoint em memória.
+
+- `AdvanceDetailed` recebe segundos e acumula a fração de microssegundo. `AdvanceMicroseconds` usa o relógio inteiro. `ReadView().Spatial` expõe poses racionais XZ, geração, ações, reservas de escudo, Hold e relógio de continuidade. Resultados tipados acompanham o envelope `ExpeditionEvent.Spatial`. A identidade de evento usa sessão, tentativa e ID de evento. Entidade e ação têm escopo de encontro.
+- Cada trecho de marcha compartilha o navegador contínuo e termina na reunião de sua etapa. O combate usa as mesmas consultas de geometria, primeiro contato e giro. Um ator pode plantar a pose racional do seu segmento ao iniciar a primária. Cada etapa usa seus dois spawns e perfis C2. O Capataz da quinta etapa tem agenda própria de pesados.
+- O driver serializa `TryActivateShield(ShieldCommand)` com os avanços. A operação aceita informa ativação, expiração e recarga no recibo. Um comando aceito em uma fronteira ainda pendente precede a resolução dessa fronteira. O domínio não retrodata comandos.
+- `ContinuationCommand` confirma o resultado publicado por ID e cursor e controla a repetição. Depois do aceite, novos deltas acionam a contagem de 4 s se a continuação estiver autorizada. Uma tentativa nova consome apenas o delta até a sua barreira. `ResumeNavigation` pede nova busca em Hold técnico.
+
+Os oráculos em `tests/Aetherforge.Checks/ExpeditionSpatial*Checks.cs` exercitam T01–T16, N06/N08, C01, as cinco etapas da equipe preparada e a continuidade transacional. As sondas exatas dirigem posições e ações para reproduzir empates, perda de visão e fronteiras de recarga.
+
 ## 13. Gates GAMELAB-29/30 e decisão antes de C3
 
 Consulta desta execução: 29 e 30 `backlog`, sem comentários; 25/27/28 `in_review`. Comentários de entrega e pareceres foram lidos; as contagens de testes anteriores são evidência herdada, não execução desta C2. GAMELAB-27 não recomenda aceite integral de VFX-01 em `1fae849`: P2 de visibilidade e P2 de cobertura. GAMELAB-28 reproduziu primeiro número ativo/oculto e não certificou todos os casos. Nenhum novo teste de domínio elimina esses P2.

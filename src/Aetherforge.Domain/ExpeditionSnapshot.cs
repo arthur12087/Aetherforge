@@ -39,6 +39,8 @@ public sealed class ExpeditionMemberView
 /// <summary>Detached immutable view; collections never expose mutable party, enemy or inventory state.</summary>
 public sealed class ExpeditionReadModel
 {
+    public string RulesetId { get; }
+    public ExpeditionSpatialView? Spatial { get; }
     public string SessionId { get; }
     public long AttemptId { get; }
     public long StateRevision { get; }
@@ -64,6 +66,8 @@ public sealed class ExpeditionReadModel
     public IReadOnlyList<ExpeditionDrop> PendingDrops { get; }
     internal ExpeditionReadModel(ExpeditionSimulation sim)
     {
+        RulesetId = sim.RulesetId;
+        Spatial = sim.ReadSpatial();
         SessionId=sim.SessionId; AttemptId=sim.AttemptId; StateRevision=sim.StateRevision; InventoryRevision=sim.InventoryRevision;
         Phase=sim.Phase; Management=sim.Management; Paused=sim.Paused; StageIndex=sim.StageIndex; Victories=sim.Victories;
         Elapsed=sim.Elapsed; Distance=sim.Distance; EncounterAt=sim.EncounterAt; PhaseRemaining=sim.PhaseRemaining;
@@ -82,7 +86,7 @@ public sealed class ExpeditionReadModel
 public sealed class ExpeditionSnapshot
 {
     internal ExpeditionSimulation State { get; }
-    public string RulesetId => "v19-equipment-1";
+    public string RulesetId => View.RulesetId;
     public ExpeditionReadModel View { get; }
     public uint Seed { get; }
     public uint RandomState { get; }
@@ -137,11 +141,31 @@ public sealed partial class ExpeditionSimulation
     {
         if (snapshot==null) throw new ArgumentNullException(nameof(snapshot));
         var sim=snapshot.State.CloneState(); sim.ValidateState();
+        if (sim._spatial != null) sim.ValidateSpatialState(restore: true);
         sim._checkpointSink=checkpointSink ?? VolatileExpeditionCheckpointSink.Instance;
         sim.ObserveLegacyParty();
         return sim;
     }
     internal IReadOnlyList<ExpeditionOperationReceipt> OperationHistory => Array.AsReadOnly(_operations.Values.ToArray());
     internal (double[] Hero,double[] Enemy,int[] Swings,double Began,double Ends,double From,double Shield,double ShieldReady,double HealReady,int EventId) CaptureTimers()
-        => ((double[])_heroNext.Clone(),(double[])_enemyNext.Clone(),(int[])_enemySwings.Clone(),_phaseBeganAt,_phaseEndsAt,_marchFrom,_shieldUntil,_shieldReadyAt,_healReadyAt,_nextEventId);
+    {
+        if (_spatial == null)
+            return ((double[])_heroNext.Clone(),(double[])_enemyNext.Clone(),(int[])_enemySwings.Clone(),_phaseBeganAt,_phaseEndsAt,_marchFrom,_shieldUntil,_shieldReadyAt,_healReadyAt,_nextEventId);
+        var combat = _spatial.Combat;
+        var hero = new double[3];
+        var enemy = new double[2];
+        var swings = new int[2];
+        if (combat != null)
+        {
+            for (int i = 0; i < hero.Length; i++) hero[i] = (double)combat.Actors[i].Ready / UsPerSecond;
+            for (int i = 0; i < enemy.Length; i++)
+            {
+                enemy[i] = (double)combat.Actors[i + FirstHostile].Ready / UsPerSecond;
+                swings[i] = combat.Actors[i + FirstHostile].Swings;
+            }
+        }
+        return (hero, enemy, swings, _phaseBeganAt, Phase == ExpeditionPhase.Loot ? (double)_spatial.LootUntil / UsPerSecond : 0,
+            _marchFrom, (double)Math.Max(0, _spatial.ShieldEnds) / UsPerSecond, (double)_spatial.ShieldReady / UsPerSecond,
+            (double)_spatial.HealReady / UsPerSecond, _nextEventId);
+    }
 }

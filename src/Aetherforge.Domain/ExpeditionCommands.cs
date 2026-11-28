@@ -5,16 +5,18 @@ namespace Aetherforge.Domain;
 
 public enum ExpeditionManagement { None, Requested, Active }
 public enum EquipmentAction { Equip, Unequip }
-public enum RouteAction { RequestManagement, CancelManagementRequest, FinishManagement, SetPaused, Retreat, RestartRoute, ResetSession }
+public enum RouteAction { RequestManagement, CancelManagementRequest, FinishManagement, SetPaused, Retreat, RestartRoute, ResetSession, ResumeNavigation }
+public enum ContinuationAction { AcknowledgeResult, StopAtEnd, ContinueRoute, TryAdvance }
 public enum CommandOutcome { Applied, NoChange, Rejected, Replay }
 public enum ExpeditionCode
 {
     Applied, NoChange, InvalidCommand, InvalidOperationId, SessionMismatch, AttemptMismatch,
     OperationConflict, MemberNotFound, InCombat, ManagementRequired, ManagementActive,
     StaleComparison, ItemNotAtExpectedLocation, RoleMismatch, SlotMismatch, BagFull,
-    InvalidState, NumericOverflow, CheckpointFailed, CommitIndeterminate
+    InvalidState, NumericOverflow, CheckpointFailed, CommitIndeterminate,
+    NotInCombat, Cooldown, ActorDead, Paused, TechnicalHold, ResultMismatch, ContinuationHeld
 }
-public enum AdvanceStopReason { Horizon, Paused, Management, Terminal, CheckpointFailed }
+public enum AdvanceStopReason { Horizon, Paused, Management, Terminal, CheckpointFailed, TechnicalHold, AttemptStarted }
 
 public abstract class ExpeditionCommand
 {
@@ -62,6 +64,31 @@ public sealed class RouteCommand : ExpeditionCommand
         SessionId==c.SessionId && AttemptId==c.AttemptId && Action==c.Action && Paused==c.Paused;
 }
 
+public sealed class ShieldCommand : ExpeditionCommand
+{
+    public ShieldCommand(string operationId, string sessionId, long attemptId)
+        : base(operationId, sessionId, attemptId) { }
+
+    internal override bool SamePayload(ExpeditionCommand other) => other is ShieldCommand &&
+        SessionId == other.SessionId && AttemptId == other.AttemptId;
+}
+
+public sealed class ContinuationCommand : ExpeditionCommand
+{
+    public ContinuationAction Action { get; }
+    public long ResultId { get; }
+    public int EventCursor { get; }
+    public bool Enabled { get; }
+
+    public ContinuationCommand(string operationId, string sessionId, long attemptId, ContinuationAction action,
+        long resultId = 0, int eventCursor = 0, bool enabled = true) : base(operationId, sessionId, attemptId)
+    { Action = action; ResultId = resultId; EventCursor = eventCursor; Enabled = enabled; }
+
+    internal override bool SamePayload(ExpeditionCommand other) => other is ContinuationCommand command &&
+        SessionId == command.SessionId && AttemptId == command.AttemptId && Action == command.Action &&
+        ResultId == command.ResultId && EventCursor == command.EventCursor && Enabled == command.Enabled;
+}
+
 public sealed class EquipmentPreview
 {
     public ComparisonQuery Query { get; }
@@ -97,8 +124,10 @@ public sealed class ExpeditionOperationReceipt
     public string? PreviousItemId { get; }
     public string? EquippedItemId { get; }
     public int PendingRecovered { get; }
-    internal ExpeditionOperationReceipt(ExpeditionCommand command,long revision,string? previous=null,string? equipped=null,int recovered=0)
-    { Command=command; AppliedRevision=revision; PreviousItemId=previous; EquippedItemId=equipped; PendingRecovered=recovered; }
+    public ExpeditionShieldView? Shield { get; }
+    internal ExpeditionOperationReceipt(ExpeditionCommand command,long revision,string? previous=null,string? equipped=null,int recovered=0,
+        ExpeditionShieldView? shield=null)
+    { Command=command; AppliedRevision=revision; PreviousItemId=previous; EquippedItemId=equipped; PendingRecovered=recovered; Shield=shield; }
 }
 
 public sealed class CommandResult

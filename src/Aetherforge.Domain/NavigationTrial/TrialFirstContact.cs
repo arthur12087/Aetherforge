@@ -309,10 +309,10 @@ namespace Aetherforge.Domain.NavigationTrial
         }
 
         internal static TrialContactResult QueryMovement(TrialMap map, IReadOnlyList<TrialTrajectory> paths,
-            bool[] active, long from, long to) => QueryCore(map, paths, from, to, active);
+            bool[] active, long from, long to, long[]? radii = null) => QueryCore(map, paths, from, to, active, radii);
 
         private static TrialContactResult QueryCore(TrialMap map, IReadOnlyList<TrialTrajectory> paths,
-            long from, long to, bool[]? active)
+            long from, long to, bool[]? active, long[]? radii = null)
         {
             if (from < 0 || to < from || paths.Any(path => path.StartUs > from))
                 throw new ArgumentException("Invalid first-contact interval");
@@ -387,13 +387,14 @@ namespace Aetherforge.Domain.NavigationTrial
                 var p = paths[first];
                 var start = p.At(from);
                 var end = p.At(to);
+                long clearance = (radii?[first] ?? 350000) + 100000;
                 {
                     if (!map.Inside(start)) invalid = true;
                     for (int edge = 0; edge < map.Boundary.Count; edge++)
                     {
                         var (a, b) = map.Boundary[edge];
-                        if (Outside(start.X, start.D, end.X, end.D, Math.Min(a.X,b.X), Math.Max(a.X,b.X), 450000) ||
-                            Outside(start.Z, start.D, end.Z, end.D, Math.Min(a.Z,b.Z), Math.Max(a.Z,b.Z), 450000)) continue;
+                        if (Outside(start.X, start.D, end.X, end.D, Math.Min(a.X,b.X), Math.Max(a.X,b.X), clearance) ||
+                            Outside(start.Z, start.D, end.Z, end.D, Math.Min(a.Z,b.Z), Math.Max(a.Z,b.Z), clearance)) continue;
                         bool vertical = a.X == b.X;
                         long alongLow = vertical ? a.Z : a.X;
                         long alongHigh = vertical ? b.Z : b.X;
@@ -422,7 +423,7 @@ namespace Aetherforge.Domain.NavigationTrial
                             var du = mid < alongLow ? u - alongLow : mid > alongHigh ? u - alongHigh : 0;
                             var dv = mid < alongLow ? v - alongLow : mid > alongHigh ? v - alongHigh : 0;
                             Measure(lo, hi, Coordinate(l,!vertical) - across, du, Coordinate(r,!vertical) - across,
-                                dv, 450000, kind, first, -1, edge, a, b);
+                                dv, clearance, kind, first, -1, edge, a, b);
                         }
                     }
                 }
@@ -431,17 +432,18 @@ namespace Aetherforge.Domain.NavigationTrial
                 {
                     if (active != null && !active[second]) continue;
                     var q = paths[second];
+                    long separation = (radii?[first] ?? 350000) + (radii?[second] ?? 350000) + 100000;
                     foreach (var (lo, hi) in Intervals(Cuts(from, to, p, q)))
                     {
                         var l = p.At(lo); var r = p.At(hi);
                         var m = q.At(lo); var n = q.At(hi);
                         // Most intervals have well-separated bodies; keep the
                         // inexpensive exact boolean predicate on that hot path.
-                        bool separated = TrialRational.Swept(l, r, m, n);
+                        bool separated = TrialRational.Swept(l, r, m, n, separation);
                         if (active != null && separated) continue;
                         Measure(lo, hi, Coordinate(l,false)-Coordinate(m,false), Coordinate(l,true)-Coordinate(m,true),
                             Coordinate(r,false)-Coordinate(n,false), Coordinate(r,true)-Coordinate(n,true),
-                            800000, TrialContactKind.Pair, first, second, -1);
+                            separation, TrialContactKind.Pair, first, second, -1);
                     }
                 }
             }

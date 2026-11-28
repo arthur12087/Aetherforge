@@ -263,20 +263,20 @@ namespace Aetherforge.Domain.NavigationTrial
                 _turnGoal[i] = bearing;
                 switch (i)
                 {
-                    case 0: Start(i, target, TrialActionKind.Melee, 240000, 540000, 1600000, 22); break;
-                    case 1: Start(i, target, TrialActionKind.Ranged, 120000, 340000, 1250000, 26); break;
+                    case 0: StartProfile(i, target, TrialActionKind.Melee, ExpeditionActionProfile.Guard, 22); break;
+                    case 1: StartProfile(i, target, TrialActionKind.Ranged, ExpeditionActionProfile.Gunner, 26); break;
                     case Alchemist:
-                        if (target == Sentry) Start(i, target, TrialActionKind.AlchemistBasic, 200000, 440000, 2400000, 6);
-                        else Start(i, target, TrialActionKind.Infusion, 360000, 600000, 4000000, 42);
+                        if (target == Sentry) StartProfile(i, target, TrialActionKind.AlchemistBasic, ExpeditionActionProfile.Alchemist, 6);
+                        else StartProfile(i, target, TrialActionKind.Infusion, ExpeditionActionProfile.Infusion, 42);
                         break;
                     case Sentry:
                         if (!_impactRegression && _heavyDueUs >= 0 && TimeUs >= _heavyDueUs)
                         {
                             _heavyDueUs = checked(TimeUs + HeavyIntervalUs);
-                            Start(i, target, TrialActionKind.SentryHeavy, HeavyWindupUs, HeavyEndUs, _sentryCadenceUs, _heavyPower);
+                            StartProfile(i, target, TrialActionKind.SentryHeavy, ExpeditionActionProfile.ForemanHeavy, _heavyPower, _sentryCadenceUs);
                             Trace(i, $"HeavyAnnounced action={_actionSequence} target={target} impact={TimeUs + HeavyWindupUs} nextDue={_heavyDueUs}");
                         }
-                        else Start(i, target, TrialActionKind.SentryStrike, 400000, 750000, _sentryCadenceUs, _sentryPower);
+                        else StartProfile(i, target, TrialActionKind.SentryStrike, ExpeditionActionProfile.Sentry, _sentryPower, _sentryCadenceUs);
                         break;
                 }
             }
@@ -308,6 +308,12 @@ namespace Aetherforge.Domain.NavigationTrial
                 }
                 if (sourceDead) _actions[actor] = null;
             }
+        }
+
+        private void StartProfile(int actor, int target, TrialActionKind kind, ExpeditionActionProfile profile, int power, long? cadence = null)
+        {
+            var timing = SpatialCombatRules.Timing(profile);
+            Start(actor, target, kind, timing.Impact, timing.End, cadence ?? timing.Cadence, power);
         }
 
         private void Start(int actor, int target, TrialActionKind kind, long windup, long end, long cooldown, int power)

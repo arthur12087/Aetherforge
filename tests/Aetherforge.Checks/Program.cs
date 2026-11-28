@@ -1,9 +1,16 @@
 using Aetherforge.Domain;
 using Aetherforge.Persistence;
 
+if (args.SequenceEqual(new[] { "--spatial-only" }))
+{
+    ExpeditionSpatialChecks.Run();
+    return;
+}
+
 ExpeditionChecks.Run();
 ProgressionChecks.Run();
 EquipmentChecks.Run();
+ExpeditionSpatialChecks.Run();
 Console.WriteLine("PASS: expedição local, marcha, cinco etapas, papéis, cura, escudo, pausa, recuo, derrota, determinismo e limites.");
 
 void Require(bool condition, string message) { if (!condition) throw new InvalidOperationException(message); }
