@@ -1,15 +1,19 @@
 # Aliados no ensaio da fornalha
 
-Abra `res://NavigationTrial.tscn` para percorrer a fornalha com Guarda, Pistoleiro e Alquimista. Ao chegar ao pátio final, o grupo enfrenta uma sentinela de teste em postos fixos. `F` ativa o escudo, Espaço pausa, `C` salva um checkpoint volátil, `R` restaura e Tab inicia outra tentativa pelo outro contorno.
+Abra `res://NavigationTrial.tscn` para percorrer a fornalha com Guarda, Pistoleiro e Alquimista. Ao chegar ao pátio final, os aliados saem da marcha e escolhem postos para enfrentar a sentinela. `F` ativa o escudo, Espaço pausa, `C` salva um checkpoint volátil, `R` restaura e Tab inicia outra tentativa pelo outro contorno.
 
 ```powershell
 . ./scripts/Environment.ps1
 & $godotExe --path $clientDir res://NavigationTrial.tscn
 ```
 
-Os slots estáveis 0/1/2 correspondem ao Guarda/tanque, ao Pistoleiro/DPS e ao Alquimista/suporte. Os wrappers do PR #8 (`7fecb6f`) retêm a raiz em escala 1, a frente em −Z e os pontos HeadAnchor, AimPoint e Muzzle. A posição e a direção de movimento são lidas da navegação. O controlador visual usa giro limitado a 720 °/s e avança o ciclo de marcha pela distância percorrida, com 2,33 m por ciclo. O raio de 0,35 m e o clearance de 0,45 m pertencem à navegação.
+Os slots estáveis 0/1/2 correspondem ao Guarda/tanque, ao Pistoleiro/DPS e ao Alquimista/suporte. Os wrappers do PR #8 (`7fecb6f`) retêm a raiz em escala 1, a frente em −Z e os pontos HeadAnchor, AimPoint e Muzzle. A animação de marcha avança pela distância percorrida, com 2,33 m por ciclo. O raio de 0,35 m e o clearance de 0,45 m pertencem à navegação.
 
-O relógio inteiro de `TrialEncounter` usa as janelas C2.1 de Guarda, DPS, infusão e sentinela. O início fixa autor, alvo e potência. O impacto aplica HP uma vez, com ordem por slot e verificação de alcance e visão dos postos. A infusão prioriza o vivo com menor proporção de HP dentro do limiar de 72%. O escudo manual tem duração de 4 s, recarga de 12 s e recebe 35% do dano no Guarda. O modo de prova programa a ativação em 2,6 s para medir a mitigação. A variante letal permite examinar morte e continuidade.
+A reserva de postos segue Guarda, Pistoleiro e Alquimista. Anéis C1 em passos de 30° geram candidatos, filtrados por clearance, ocupação, coesão, alcance e visão. O suporte prioriza cobertura dos vivos e do Guarda e o lado protegido. O custo do caminho e a ordem dos anéis e ângulos resolvem os demais empates. Uma reta certificada que atinge o limite inferior dispensa a expansão. As demais buscas compartilham 512 expansões por rodada de 100 ms no ensaio, com teto de 8.192. `NoPath` sinaliza a falta de posto e dois segundos em `PathPending` sinalizam `NavigationBudgetExceeded`. A reserva dura pelo menos 0,60 s diante de deslocamento do mesmo alvo. A partir de 0,50 m pede-se outro posto após o compromisso, salvo invalidação da geometria, troca de foco ou bloqueio físico.
+
+No pátio, `TrialEncounter` confirma posição e rumo em miligraus. O giro toma o arco curto, resolve 180° no sentido positivo e usa até 360°/s em movimento ou 540°/s durante uma ação. A ação começa com posto, alcance e visão válidos e erro ≤15°. A raiz fica plantada durante preparação e recuperação. Cada ação fixa o alvo e revalida alcance e visão no impacto, com um único registro de resolução e delta zero se a geometria falhar.
+
+O ensaio usa as janelas C2.1 de Guarda, DPS, infusão e sentinela. A infusão prioriza o vivo com menor proporção de HP dentro do limiar de 72%. O escudo manual tem duração de 4 s, recarga de 12 s e recebe 35% do dano no Guarda. O modo de prova programa a ativação em 2,6 s para medir a mitigação. A variante letal permite examinar morte e continuidade.
 
 O AnimationPlayer é amostrado pelo tempo lógico. O contato do golpe, tiro e pulso mapeia para 0,38 s, 0,20 s e 0,40 s de seus clipes. A transição visual de 85 ms conserva a pose anterior e usa a fase já transcorrida. A prioridade é morte, ação primária, brace, reação ao dano e locomoção. A queda usa diretamente o clipe revisado e mantém a pose final. O traço usa Muzzle e AimPoint e vive por 140 ms a partir do impacto confirmado. O checkpoint guarda relógios, eventos, pose, transição, esqueleto, LOD, câmera e geração da tentativa.
 
@@ -31,4 +35,4 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/Test-NavigationT
 
 `-ClipFrames` exporta frames brutos de uma execução gráfica separada para gravar trechos da travessia N e do encontro. As métricas comparativas usam execução sem essa exportação. As checagens de geometria amostram malha skinned, props e folga de vértices abaixo de 0,40 m na altura da mureta. A medição contínua da câmera usa o envelope e os quads.
 
-A fatia demonstra um encontro isolado. Postos móveis, validação de alinhamento para início de ações, ataque básico do suporte, escalonamento completo de pesados e escudo automático, HUD/Stage/Vitals, continuidade da expedição, recuperação geral do corredor e QA humano ficam para a sequência de integração.
+A fatia demonstra um encontro isolado. O ataque básico do suporte, a agenda completa e o lote de impactos, HUD/Stage/Vitals, continuidade da expedição e QA humano ficam para a sequência de integração.

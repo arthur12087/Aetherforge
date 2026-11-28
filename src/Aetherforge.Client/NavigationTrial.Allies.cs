@@ -85,9 +85,12 @@ public partial class NavigationTrial
         _presentedUs = PresentationTimeUs;
         for (int i = 0; i < _allies.Length; i++)
         {
-            var p = _model.PresentationPosition(i);
+            var p = _encounter?.Position(i) ?? _model.PresentationPosition(i);
+            float yaw = _encounter is { } encounter
+                ? -Mathf.Pi / 2 - encounter.Heading(i) * (Mathf.Pi / 180000f)
+                : Heading(_model.Actors[i]);
             _allies[i]!.Present(_actors[i], i, new Vector3((float)p.MetresX,0,(float)p.MetresZ),
-                Heading(_model.Actors[i]), elapsed, _encounter);
+                yaw, elapsed, _encounter);
         }
         PresentEncounterFeedback();
         return elapsed / 1e6;
@@ -123,7 +126,7 @@ public partial class NavigationTrial
     private void RestoreState(TrialViewCheckpoint snapshot)
     {
         _model = TrialSimulation.Restore(snapshot.Navigation, _grid);
-        _encounter = snapshot.Encounter?.Checkpoint();
+        _encounter = snapshot.Encounter is { } encounter ? TrialEncounter.Restore(encounter) : null;
         _attempt = snapshot.Attempt;
         _presentedUs = PresentationTimeUs;
         _accumulator = 0;
@@ -142,24 +145,34 @@ public partial class NavigationTrial
 
     private object? EncounterEvidence() => _encounter is not { } combat ? null : new
     {
-        combat.TimeUs, combat.ShieldActive, combat.ShieldAtUs, combat.Won, combat.Lost,
+        combat.TimeUs, combat.ShieldActive, combat.ShieldAtUs, combat.Won, combat.Lost, combat.Hold,
+        combat.PeakPostExpansions, combat.TotalPostExpansions, combat.PostTrace,
+        posts = Enumerable.Range(0,3).Select(id => new { id, position=combat.Position(id).ToString(),
+            post=combat.Post(id).ToString(), heading=combat.Heading(id), status=combat.PostStatus(id) }).ToArray(),
         hp = Enumerable.Range(0,4).Select(combat.Hp).ToArray(),
         actions = Enumerable.Range(0,4).Select(i => combat.Action(i) is { } action
             ? new { kind = action.Kind.ToString(), action.Target, action.StartUs, action.ImpactUs, action.EndUs,
                 phase = combat.TimeUs < action.ImpactUs ? "windup" : "recovery" } : null).ToArray(),
-        impacts = combat.Impacts.Select(i => new { i.Sequence, i.Source, i.Target, kind=i.Kind.ToString(), i.AtUs,i.Before,i.After }).ToArray()
+        impacts = combat.Impacts.Select(i => new { i.Sequence, i.Source, i.Target, kind=i.Kind.ToString(), i.AtUs,i.Before,i.After,i.Outcome }).ToArray()
     };
 
     private void UpdateAllyOverlay()
     {
         if (_encounter is not { } combat) return;
-        string status = combat.Won ? "Vitória" : combat.Lost ? "Derrota" : $"Sentinela {combat.Hp(3)} HP";
+        string status = combat.Hold.Length > 0 ? combat.Hold
+            : combat.Won ? "Vitória" : combat.Lost ? "Derrota" : $"Sentinela {combat.Hp(3)} HP";
         _status.Text = $"Pátio de prova · {status} · {combat.TimeUs/1e6:0.00}s · F escudo · Espaço pausa · C/R checkpoint\n" +
             string.Join("   ", _allies.Select((ally, id) =>
             {
                 var value = ally!;
                 string phase = combat.Action(id) is { } action ? combat.TimeUs < action.ImpactUs ? " preparação" : " recuperação" : "";
-                return $"{TrialAllyVisual.Roles[id]} {combat.Hp(id)} HP · {value.Pose.Clip}{phase} · LOD{value.Lod}";
+                string post = combat.PostStatus(id) switch
+                {
+                    "PathPending" => " · buscando posto",
+                    "NoPath" => " · sem posto",
+                    _ => ""
+                };
+                return $"{TrialAllyVisual.Roles[id]} {combat.Hp(id)} HP · {value.Pose.Clip}{phase}{post} · LOD{value.Lod}";
             }));
         if (combat.LastImpact is TrialImpact result)
             _indicator.Text += $" · {result.Kind} {result.After-result.Before:+0;-0;0} HP";
@@ -168,6 +181,8 @@ public partial class NavigationTrial
     private string? EncounterCapture()
     {
         var combat = _encounter!;
+        if (combat.Impacts.Count == 0 && _allies.Any(a => a!.Pose.Clip == "march") &&
+            !_captures.Contains("ally-post-march")) return "ally-post-march";
         if (_allies[0]!.Pose.Clip == "shield_brace" && !_captures.Contains("ally-shield-brace")) return "ally-shield-brace";
         if (combat.LastImpact is { } impact)
         {
@@ -211,7 +226,8 @@ public partial class NavigationTrial
 
     private bool DriveEncounterCheck()
     {
-        if (_encounterVerified || _encounter!.TimeUs < 425000) return false;
+        if (_encounterVerified || _encounter!.Action(0) is not { Kind: TrialActionKind.Melee } action ||
+            _encounter.TimeUs >= action.ImpactUs) return false;
         _ = ExerciseEncounter();
         return true;
     }
@@ -224,7 +240,7 @@ public partial class NavigationTrial
             var snapshot = MeasureRestore("encounter-windup");
             var combat = _encounter!;
             if (combat.Action(0) is not { Kind: TrialActionKind.Melee } action || combat.TimeUs >= action.ImpactUs ||
-                combat.Hp(TrialEncounter.Sentry) != 240 || _allies[0]!.Pose.Clip != "attack_melee")
+                _allies[0]!.Pose.Clip != "attack_melee")
                 throw new InvalidOperationException("Guard windup must precede damage.");
             var window = GetWindow().Size;
             bool compact = _compact;
@@ -271,14 +287,15 @@ public partial class NavigationTrial
             whole.Advance(2500000);
             long span = action.ImpactUs - split.TimeUs;
             split.Advance(span - 1);
-            if (split.Hp(TrialEncounter.Sentry) != 240) throw new InvalidOperationException("Damage before impact.");
+            if (split.Impacts.Any(i => i.Source == 0)) throw new InvalidOperationException("Guard damage before impact.");
+            int before = split.Hp(TrialEncounter.Sentry);
             split.Advance(1);
-            if (split.Hp(TrialEncounter.Sentry) != 218 || split.Impacts.Count != 1)
+            if (split.Impacts.Count(i => i.Source == 0 && i.AtUs == action.ImpactUs &&
+                i.Before == before && i.After == before - 22) != 1)
                 throw new InvalidOperationException("Guard impact was missing or duplicated.");
-            split = split.Checkpoint();
+            split = TrialEncounter.Restore(split.Checkpoint());
             split.Advance(2500000 - span);
-            if (!whole.Impacts.SequenceEqual(split.Impacts) || whole.TimeUs != split.TimeUs ||
-                !Enumerable.Range(0,4).All(i => whole.Hp(i)==split.Hp(i) && Nullable.Equals(whole.Action(i),split.Action(i))))
+            if (whole.Fingerprint != split.Fingerprint)
                 throw new InvalidOperationException("Partition and restore changed encounter results.");
             RestoreState(snapshot);
             Present(0);

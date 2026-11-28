@@ -134,7 +134,6 @@ internal sealed class TrialAllyVisual
             if (encounter.Hp(actor) == 0 && received is TrialImpact lethal)
             {
                 clip = "death"; cue = lethal.AtUs; phase = (now - cue) / 1e6;
-                heading = previous.Yaw;
             }
             else if (encounter.Action(actor) is TrialAction action)
             {
@@ -148,7 +147,6 @@ internal sealed class TrialAllyVisual
                 phase = now < action.ImpactUs
                     ? marker * (now - cue) / (action.ImpactUs - cue)
                     : marker + (Length(clip) - marker) * (now - action.ImpactUs) / (action.EndUs - action.ImpactUs);
-                heading = Face(encounter.Post(actor), encounter.Post(action.Target));
             }
             else if (actor == 0 && encounter.ShieldAtUs >= 0 && now - encounter.ShieldAtUs < 800000)
             {
@@ -158,15 +156,14 @@ internal sealed class TrialAllyVisual
             {
                 clip = "hurt"; cue = hit.AtUs; phase = (now - cue) / 1e6;
             }
-            else
-                heading = Face(encounter.Post(actor), encounter.Post(actor == 2 ? 0 : TrialEncounter.Sentry));
         }
 
         bool changed = previous.Clip != clip || previous.Cue != cue;
         if (clip == "idle") phase = ((changed ? 0 : previous.Sample) + delta) % Length(clip);
         if (clip == "march") phase = ((changed ? 0 : previous.Sample) + travelled / MarchStrideMetres * Length(clip)) % Length(clip);
         float turn = Mathf.AngleDifference(previous.Yaw, heading);
-        float yaw = previous.Yaw + Mathf.Clamp(turn, -(float)(Math.Tau * 2 * delta), (float)(Math.Tau * 2 * delta));
+        float yaw = encounter != null ? heading :
+            previous.Yaw + Mathf.Clamp(turn, -(float)(Math.Tau * 2 * delta), (float)(Math.Tau * 2 * delta));
         // A death starts directly at the reviewed fall. Blending from an
         // unrelated action could pull the corrected falling mesh into the floor.
         var from = changed ? clip == "death" ? null : CaptureBones() : previous.BlendFrom;
@@ -197,7 +194,6 @@ internal sealed class TrialAllyVisual
         foreach (var attachment in _attachments) attachment.OnSkeletonUpdate();
     }
 
-    private static float Face(TrialPoint from, TrialPoint to) => Mathf.Atan2(from.X - to.X, from.Z - to.Z);
 
     internal void UpdateLod(Camera3D camera)
     {

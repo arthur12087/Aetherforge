@@ -35,8 +35,9 @@ namespace Aetherforge.Domain.NavigationTrial
         public long AtUs { get; }
         public int Before { get; }
         public int After { get; }
+        public string Outcome { get; }
 
-        internal TrialImpact(int sequence, int source, TrialAction action, int before, int after)
+        internal TrialImpact(int sequence, int source, TrialAction action, int before, int after, string outcome)
         {
             Sequence = sequence;
             Source = source;
@@ -45,16 +46,15 @@ namespace Aetherforge.Domain.NavigationTrial
             AtUs = action.ImpactUs;
             Before = before;
             After = after;
+            Outcome = outcome;
         }
     }
 
-    // One fixed-post encounter at the end of the isolated navigation trial.
-    // Its integer clock owns impacts and HP; the client only samples the result.
-    public sealed class TrialEncounter
+    // One encounter at the end of the isolated navigation trial. The client
+    // samples confirmed poses, headings and impacts on its integer clock.
+    public sealed partial class TrialEncounter
     {
         public const int Sentry = 3;
-        private readonly TrialPoint[] _posts;
-        private readonly bool[,] _inReach = new bool[4,4];
         private readonly int _sentryPower;
         private readonly int[] _maximum = { 100, 80, 80, 240 };
         private int[] _hp;
@@ -71,7 +71,6 @@ namespace Aetherforge.Domain.NavigationTrial
         public bool Finished => _terminalUs >= 0 && TimeUs == _terminalUs + 1000000;
         public IReadOnlyList<TrialImpact> Impacts => _impacts.AsReadOnly();
         public TrialImpact? LastImpact => _impacts.Count > 0 ? _impacts[_impacts.Count - 1] : (TrialImpact?)null;
-        public TrialPoint Post(int id) => _posts[id];
         public int Hp(int id) => _hp[id];
         public TrialAction? Action(int id) => _actions[id];
         public TrialImpact? LastReceived(int id) => _received[id];
@@ -81,18 +80,21 @@ namespace Aetherforge.Domain.NavigationTrial
         {
             if (!navigation.Complete) throw new InvalidOperationException("The party must reach the encounter posts.");
             var guard = navigation.Actors[0].At().Rounded;
-            _posts = navigation.Actors.Select(actor => actor.At().Rounded)
-                .Append(new TrialPoint(guard.X + 1450000, guard.Z)).ToArray();
+            _movement = TrialSimulation.PostMovement(navigation);
+            _sentry = new TrialPoint(guard.X + 1450000, guard.Z);
             _sentryPower = lethalSentry ? 120 : 40;
             _hp = (int[])_maximum.Clone();
-            for (int source = 0; source <= Sentry; source++)
-                for (int target = 0; target <= Sentry; target++)
-                    _inReach[source,target] = HasReach(navigation.Grid.Map, source, target);
+            for (int id = 0; id < Sentry; id++)
+            {
+                var direction = _movement.Actors[id].Heading;
+                _heading[id] = TrialYaw.Exact(TrialYaw.Bearing(new TrialRational(new TrialPoint(0, 0)), new TrialRational(direction)));
+            }
+            _heading[Sentry] = TrialYaw.Exact(180000);
         }
 
         public bool TryShield()
         {
-            if (_terminalUs >= 0 || _hp[0] == 0 || ShieldAtUs >= 0 && TimeUs < ShieldAtUs + 12000000) return false;
+            if (Paused || Hold.Length > 0 || _terminalUs >= 0 || _hp[0] == 0 || ShieldAtUs >= 0 && TimeUs < ShieldAtUs + 12000000) return false;
             ShieldAtUs = TimeUs;
             return true;
         }
@@ -100,23 +102,34 @@ namespace Aetherforge.Domain.NavigationTrial
         public void Advance(long elapsedUs)
         {
             if (elapsedUs < 0) throw new ArgumentOutOfRangeException(nameof(elapsedUs));
+            if (Paused || Hold.Length > 0 || Finished || elapsedUs == 0) return;
             long horizon = checked(TimeUs + elapsedUs);
-            while (TimeUs < horizon)
+            if (_nextDecision == TimeUs) ResolveBoundary();
+            while (TimeUs < horizon && Hold.Length == 0 && !Finished)
             {
-                if (_terminalUs >= 0) horizon = Math.Min(horizon, _terminalUs + 1000000);
-                long next = horizon;
+                long boundary = _terminalUs >= 0 ? _terminalUs + 1000000 : _nextDecision;
                 for (int i = 0; i < _actions.Length; i++)
                 {
                     if (_actions[i] is TrialAction active)
                     {
-                        next = Math.Min(next, active.EndUs);
-                        if (_terminalUs < 0 && active.ImpactUs > TimeUs) next = Math.Min(next, active.ImpactUs);
+                        boundary = Math.Min(boundary, active.EndUs);
+                        if (_terminalUs < 0 && active.ImpactUs > TimeUs) boundary = Math.Min(boundary, active.ImpactUs);
                     }
-                    else if (_terminalUs < 0 && _ready[i] > TimeUs && Target(i) >= 0)
-                        next = Math.Min(next, _ready[i]);
+                    else if (_terminalUs < 0 && Eligible(i))
+                    {
+                        long start = Math.Max(_ready[i], TimeUs + TrialYaw.AlignInUs(_heading[i], _turnGoal[i], TrialYaw.MarchRate));
+                        if (start > TimeUs) boundary = Math.Min(boundary, start);
+                    }
                 }
+                long next = Math.Min(horizon, boundary);
+                long dt = next - TimeUs;
+                if (_terminalUs < 0) _movement.Advance(dt);
+                for (int i = 0; i < _actions.Length; i++)
+                    if (_hp[i] > 0)
+                        _heading[i] = TrialYaw.Turn(_heading[i], _turnGoal[i],
+                            _actions[i].HasValue ? TrialYaw.PreparationRate : TrialYaw.MarchRate, dt);
                 TimeUs = next;
-                ResolveBoundary();
+                if (next == boundary) ResolveBoundary();
             }
         }
 
@@ -130,7 +143,8 @@ namespace Aetherforge.Domain.NavigationTrial
 
                 int before = _hp[action.Target];
                 int after = before;
-                if (_inReach[i, action.Target])
+                string? failure = SpatialFailure(Position(i), Position(action.Target), Range(i));
+                if (failure == null)
                 {
                     int power = action.Target == 0 && action.Kind == TrialActionKind.SentryStrike && ShieldActive
                         ? action.Power * 35 / 100 : action.Power;
@@ -138,10 +152,14 @@ namespace Aetherforge.Domain.NavigationTrial
                         ? Math.Min(_maximum[action.Target], before + power) : Math.Max(0, before - power);
                 }
                 _hp[action.Target] = after;
-                var impact = new TrialImpact(_impacts.Count + 1, i, action, before, after);
+                var impact = new TrialImpact(_impacts.Count + 1, i, action, before, after, failure ?? "Applied");
                 _impacts.Add(impact);
                 if (before != after) _received[action.Target] = impact;
-                if (after == 0) _actions[action.Target] = null;
+                if (after == 0)
+                {
+                    _actions[action.Target] = null;
+                    if (action.Target < Sentry) _movement.WithdrawActor(action.Target, true);
+                }
                 if (Won || Lost)
                 {
                     _terminalUs = TimeUs;
@@ -151,12 +169,22 @@ namespace Aetherforge.Domain.NavigationTrial
                 }
             }
             if (_terminalUs >= 0) return;
+            if (_nextDecision == TimeUs)
+            {
+                DecidePosts();
+                _nextDecision += DecisionUs;
+                if (Hold.Length > 0) return;
+                for (int i = 0; i < _actions.Length; i++) Aim(i);
+            }
 
             for (int i = 0; i < _actions.Length; i++)
             {
-                if (_actions[i].HasValue || _ready[i] > TimeUs) continue;
-                int target = Target(i);
-                if (target < 0) continue;
+                if (_actions[i].HasValue || _ready[i] > TimeUs || !Eligible(i)) continue;
+                int target = _aim[i];
+                if (SpatialFailure(Position(i), Position(target), Range(i)) != null) continue;
+                int bearing = TrialYaw.Bearing(Position(i), Position(target), Heading(i));
+                if (TrialYaw.AlignInUs(_heading[i], bearing, TrialYaw.MarchRate) != 0) continue;
+                _turnGoal[i] = bearing;
                 switch (i)
                 {
                     case 0: Start(i, target, TrialActionKind.Melee, 240000, 540000, 1600000, 22); break;
@@ -171,31 +199,62 @@ namespace Aetherforge.Domain.NavigationTrial
         {
             _actions[actor] = new TrialAction(kind, target, TimeUs, windup, end, power);
             _ready[actor] = TimeUs + cooldown;
+            Trace(actor, $"Start {kind} target={target} heading={Heading(actor)} error={TrialYaw.Error(_heading[actor], _turnGoal[actor])} at={Position(actor)}");
         }
 
-        private int Target(int actor)
+        private bool Eligible(int actor) => _hp[actor] > 0 && _aim[actor] >= 0 && _hp[_aim[actor]] > 0 &&
+            (actor == Sentry || _onPost[actor] && (actor != 2 || Patient() == _aim[actor]));
+
+        private void Aim(int actor)
         {
-            if (_hp[actor] == 0) return -1;
-            if (actor < 2) return _inReach[actor, Sentry] ? Sentry : -1;
+            if (_hp[actor] == 0) return;
+            int target = actor == Sentry ? Enumerable.Range(0, Sentry).Where(i => _hp[i] > 0 &&
+                SpatialFailure(Position(actor), Position(i), Range(actor)) == null).DefaultIfEmpty(-1).First()
+                : actor == 2 ? Patient() : Sentry;
+            _aim[actor] = target;
+            var from = Position(actor);
+            int focus = _actions[actor]?.Target ?? (target < 0 ? actor == Sentry ? 0 : Sentry : target);
+            var to = Position(focus);
+            if (actor < Sentry && !_actions[actor].HasValue && !_movement.Actors[actor].Arrived)
+            {
+                var model = _movement.Actors[actor];
+                if (model.Index < model.Route.Count) to = new TrialRational(model.Route[model.Reversing ? model.Index - 1 : model.Index]);
+            }
+            _turnGoal[actor] = TrialYaw.Bearing(from, to, Heading(actor));
+        }
+
+        private int Patient()
+        {
             int target = -1;
             for (int i = 0; i < Sentry; i++)
             {
-                if (_hp[i] == 0 || !_inReach[actor, i]) continue;
-                if (actor == Sentry) return i;
+                if (_hp[i] == 0) continue;
                 if (_hp[i] * 100 <= _maximum[i] * 72 &&
                     (target < 0 || _hp[i] * _maximum[target] < _hp[target] * _maximum[i])) target = i;
             }
             return target;
         }
 
-        private bool HasReach(TrialMap map, int source, int target)
+        // Directed witness can change the observed sentry pose at an exact
+        // timestamp. Reject positions overlapping an actor or its current path.
+        internal bool ObserveSentry(TrialPoint point)
         {
-            long range = source == 1 ? 5000000 : source == 2 ? 6000000 : 1600000;
-            var start = _posts[source];
-            var end = _posts[target];
-            long dx = start.X - end.X, dz = start.Z - end.Z;
-            return dx * dx + dz * dz <= range * range &&
-                !TrialFirstContact.FirstSightObstruction(map, new TrialRational(start), new TrialRational(end)).HasValue;
+            if (Paused || !_movement.Grid.Map.Clear(point)) return false;
+            var disk = new TrialRational(point);
+            foreach (var actor in _movement.Actors.Where(a => !a.Removed))
+            {
+                var from = actor.At();
+                if (!TrialRational.Swept(from, from, disk, disk)) return false;
+                for (int i = actor.Index; i < actor.Route.Count; i++)
+                {
+                    var to = new TrialRational(actor.Route[i]);
+                    if (!TrialRational.Swept(from, to, disk, disk)) return false;
+                    from = to;
+                }
+            }
+            _sentry = point;
+            Trace(Sentry, $"Observation {point}");
+            return true;
         }
 
         public TrialEncounter Checkpoint()
@@ -206,7 +265,28 @@ namespace Aetherforge.Domain.NavigationTrial
             copy._actions = (TrialAction?[])_actions.Clone();
             copy._received = (TrialImpact?[])_received.Clone();
             copy._impacts = new List<TrialImpact>(_impacts);
+            copy._movement = _movement.Checkpoint();
+            copy._intents = _intents.Select(p => p.Copy()).ToArray();
+            copy._heading = (long[])_heading.Clone();
+            copy._turnGoal = (int[])_turnGoal.Clone();
+            copy._aim = (int[])_aim.Clone();
+            copy._onPost = (bool[])_onPost.Clone();
+            copy._postTrace = new List<string>(_postTrace);
             return copy;
         }
+
+        public static TrialEncounter Restore(TrialEncounter saved)
+        {
+            var copy = saved.Checkpoint();
+            copy._movement = TrialSimulation.Restore(saved._movement, saved._movement.Grid);
+            return copy;
+        }
+
+        public string Fingerprint => $"{TimeUs}:{ShieldAtUs}:{_terminalUs}:{_sentry}:{_nextDecision}:{_searchCursor}:{Hold}:{Paused}:{PostBudget}:" +
+            string.Join(",", _hp) + "|" + string.Join(",", _ready) + "|" + string.Join(",", _heading) + "|" + string.Join(",", _turnGoal) +
+            "|" + string.Join(",", _aim) + "|" + string.Join(",", _onPost) + "|" + string.Join("|", _intents.Select(p => p.ToString())) +
+            "|" + string.Join(";", _actions.Select(a => a is TrialAction t ? $"{t.Kind}:{t.Target}:{t.StartUs}:{t.ImpactUs}:{t.EndUs}:{t.Power}" : "")) +
+            "|" + string.Join(";", _impacts.Select(i => $"{i.Sequence}:{i.Source}:{i.Target}:{i.AtUs}:{i.Kind}:{i.Before}:{i.After}:{i.Outcome}")) +
+            "|" + string.Join(";", _postTrace) + "|" + _movement.Fingerprint;
     }
 }

@@ -192,6 +192,7 @@ public partial class NavigationTrial : Node
                     label=CorridorCapture() ?? label;
                 if(label!=null&&_captures.Add(label)){_ = Capture(label);return;}
                 if(_model.Hold.Length>0)throw new InvalidOperationException(_model.Hold);
+                if(_encounter is { Hold.Length: > 0 })throw new InvalidOperationException(_encounter.Hold);
                 if((_model.Complete&&(_encounter==null||_encounter.Finished))||
                     _model.NorthReturnStage==TrialNorthReturnStage.Returned)_ = Finish();
                 else if(_clipFrames) _ = RecordClipFrame();
@@ -326,6 +327,7 @@ public partial class NavigationTrial : Node
             geometryMethod=UsePrimitiveActors?"primitive mesh bounds and camera-facing Label3D quads":"reviewed wrapper animation envelopes and camera-facing Label3D quads",
             allyCheck=_allyCheck,allyChecks=_allyEvidence,northReturnCheck=_northReturnCheck,_maximumGroundExtent,_maximumRequiredExtent,viewport=new[]{_viewport.Size.X,_viewport.Size.Y},frames=Stats(journeyFrames),navigation=Stats(journeyNavigation),camera=Stats(journeyCamera),wallSeconds=_wall.Elapsed.TotalSeconds,
             navigationAndPresentation=Stats(combined),routeNavigationAndPresentation=Stats(_routeFrames>0?combined.Take(_routeFrames).ToList():combined),
+            encounterNavigationAndPresentation=_routeFrames>0?Stats(combined.Skip(_routeFrames).ToList()):null,
             restoreTiming=_restoreTiming,
             _model.Grid.Map.Hash,samples=_samples},new JsonSerializerOptions{WriteIndented=true}));
         GD.Print("NAVIGATION TRIAL RENDER PASS");GetTree().Quit();

@@ -272,6 +272,9 @@ namespace Aetherforge.Domain.NavigationTrial
         private Dictionary<int,int> _parent=new Dictionary<int,int>();
         private HashSet<int> _closed=new HashSet<int>();
         private Dictionary<int,long> _goals=new Dictionary<int,long>();
+        // Encounter-only endpoints. Connectors share one frontier, and their
+        // ranked penalties dominate any path length on the trial grid.
+        private readonly Dictionary<int,(TrialPoint Point,long Penalty,int Order)>? _postGoals;
         private int _best=-1;
         private long _bestCost=long.MaxValue;
         private TrialPoint[] _reserved;
@@ -289,6 +292,35 @@ namespace Aetherforge.Domain.NavigationTrial
             foreach(int n in grid.Connect(start,branch))
             { if(!InArea(TrialGrid.Point(n))||!Free(start,TrialGrid.Point(n)))continue;long g=TrialPoint.Length(start,TrialGrid.Point(n)); _g[n]=g; _parent[n]=-1; Push(new Entry(n,g,H(n))); }
             if(_goals.Count==0||_heap.Count==0) Status=TrialSearchStatus.NoPath;
+        }
+        internal TrialSearch(TrialGrid grid, TrialPoint start, TrialBranch branch, long key,
+            IReadOnlyList<(TrialPoint Point,long Penalty)> goals, TrialPoint[] reserved)
+        {
+            Start=start; Destination=start; Branch=branch; RequestKey=key;
+            _reserved=reserved;
+            _postGoals=new Dictionary<int,(TrialPoint,long,int)>();
+            for(int i=0;i<goals.Count;i++)
+            {
+                var goal=goals[i];
+                foreach(int n in grid.Connect(goal.Point,branch))
+                {
+                    var connector=TrialGrid.Point(n);
+                    if(!Free(goal.Point,connector))continue;
+                    long cost=goal.Penalty+TrialPoint.Length(connector,goal.Point);
+                    if(_goals.TryGetValue(n,out long old)&&old<=cost)continue;
+                    _goals[n]=cost;
+                    _postGoals[n]=(goal.Point,goal.Penalty,i);
+                }
+            }
+            if(_goals.Count>0)
+                foreach(int n in grid.Connect(start,branch))
+                {
+                    var connector=TrialGrid.Point(n);
+                    if(!Free(start,connector))continue;
+                    long cost=TrialPoint.Length(start,connector);
+                    _g[n]=cost;_parent[n]=-1;Push(new Entry(n,cost,H(n)));
+                }
+            if(_heap.Count==0)Status=TrialSearchStatus.NoPath;
         }
         private bool InArea(TrialPoint p) => !_area.HasValue || p.X>=_area.Value.X0+450000 && p.X<=_area.Value.X1-450000 && p.Z>=_area.Value.Z0+450000 && p.Z<=_area.Value.Z1-450000;
         private bool Free(TrialPoint a,TrialPoint b)
@@ -329,7 +361,9 @@ namespace Aetherforge.Domain.NavigationTrial
                 _closed.Add(e.Node); used++; Expansions++;
                 if(_goals.TryGetValue(e.Node,out long final)) {
                     long cost=e.G+final;
-                    if(cost<_bestCost || (cost==_bestCost && e.Node<_best)) {_best=e.Node;_bestCost=cost;}
+                    bool earlierPost=_postGoals!=null && _best>=0 && _postGoals[e.Node].Order!=_postGoals[_best].Order
+                        ? _postGoals[e.Node].Order<_postGoals[_best].Order : e.Node<_best;
+                    if(cost<_bestCost || (cost==_bestCost && earlierPost)) {_best=e.Node;_bestCost=cost;}
                 }
                 foreach(var next in grid.Neighbours(e.Node,Branch))
                 {
@@ -346,11 +380,12 @@ namespace Aetherforge.Domain.NavigationTrial
         }
         private void Finish() {
             if(_best<0){Status=TrialSearchStatus.NoPath;return;}
-            var list=new List<TrialPoint>{Destination};
+            var endpoint=_postGoals==null ? Destination : _postGoals[_best].Point;
+            var list=new List<TrialPoint>{endpoint};
             for(int n=_best;n>=0;n=_parent[n])list.Add(TrialGrid.Point(n));
             list.Add(Start);list.Reverse();Path=new List<TrialPoint>();
             foreach(var p in list)if(Path.Count==0||!Path[Path.Count-1].Equals(p))Path.Add(p);
-            Cost=_bestCost;Status=TrialSearchStatus.Found;
+            Cost=_bestCost-(_postGoals==null?0:_postGoals[_best].Penalty);Status=TrialSearchStatus.Found;
         }
         public TrialSearch Clone() {
             var copy=(TrialSearch)MemberwiseClone();

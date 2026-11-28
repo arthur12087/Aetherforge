@@ -20,7 +20,7 @@ Check(!map.Clear(TrialPoint.M(25,20.449999m)),"One micrometre inside wall margin
 Check(map.Clear(TrialPoint.M(25,20.65m),650000),"Boss-radius clearance uses union geometry");
 Check(!TrialMap.Separated(TrialPoint.M(0,0),TrialPoint.M(2,0),TrialPoint.M(2,0),TrialPoint.M(0,0)),"Swapping endpoints collides between frames");
 Check(TrialMap.Separated(TrialPoint.M(0,0),TrialPoint.M(2,0),TrialPoint.M(0,.8m),TrialPoint.M(2,.8m)),"Exact minimum separation accepted");
-var results=new List<object>();var frontierMs=new List<double>();var cloneMs=new List<double>();
+var results=new List<object>();var encounters=new List<object>();var frontierMs=new List<double>();var cloneMs=new List<double>();
 var leashQuery=new TrialLeash(grid,TrialPoint.M(14.05m,19.05m),TrialPoint.M(20.05m,19.05m),map.Floor[1],101);
 while(leashQuery.Search.Status==TrialSearchStatus.Pending)leashQuery.Search.Expand(grid,256);
 Check(leashQuery.Within==true&&leashQuery.Search.Cost==6000000,"Leash exactly 6 navigable metres accepted");
@@ -78,32 +78,7 @@ foreach(var branch in new[]{TrialBranch.North,TrialBranch.South})
     Check(checkpointed&&pending,"Checkpoint and Pending exercised");
     Check(branch!=TrialBranch.North || sawCorridor&&sim.PeakReservations>=2,"Sequential admission permits multiple corridor members");
     Check(sim.Reservations.Count==0,"Reservations released after final exit");
-    var encounter = new TrialEncounter(sim);
-    encounter.Advance(639999);
-    Check(encounter.Action(0)?.ImpactUs == 640000 && encounter.Hp(TrialEncounter.Sentry) == 240,
-        "Guard windup leaves HP unchanged until the last microsecond");
-    var windup = encounter.Checkpoint();
-    encounter.Advance(1);
-    Check(encounter.Hp(TrialEncounter.Sentry) == 218 && encounter.Impacts.Single().AtUs == 640000,
-        "Guard contact authorizes exactly one HP change at ImpactUs");
-    encounter.Advance(1960000);
-    Check(encounter.Hp(0) == 100 && encounter.Impacts.Any(i => i.Kind == TrialActionKind.Infusion && i.AtUs == 1760000),
-        "Infusion restores the sentry wound at its own impact");
-    Check(encounter.TryShield() && !encounter.TryShield(), "Shield consumes readiness once");
-    encounter.Advance(10000000);
-    Check(encounter.Won && encounter.Finished && encounter.Impacts.Any(i => i.Kind == TrialActionKind.SentryStrike &&
-        i.AtUs == 3800000 && i.Before - i.After == 14), "Encounter finishes after recovering from the shielded impact");
-    windup.Advance(17);
-    windup.Advance(1960000 - 16);
-    Check(windup.TryShield(), "Replay accepts the same shield command");
-    foreach (long chunk in new[] { 15003L, 578348L, 9406649L }) windup.Advance(chunk);
-    Check(windup.TimeUs == encounter.TimeUs && windup.Impacts.SequenceEqual(encounter.Impacts),
-        "Partitions from windup checkpoint preserve the combat timeline");
-    var lethal = new TrialEncounter(sim,true);
-    lethal.Advance(20000000);
-    Check(lethal.Won && lethal.Finished && lethal.Hp(0) == 0 &&
-        !lethal.Impacts.Any(i => i.Source == 0 && i.AtUs >= 1400000 || i.Kind == TrialActionKind.Infusion && i.Target == 0),
-        "Lethal damage stops future guard actions and rules out resurrection by infusion");
+    encounters.Add(TrialPostChecks.Run(sim,Check));
     results.Add(new{branch=branch.ToString(),sim.TimeUs,ticks,minimumSeparation,sim.PeakReservations,sim.CohesionWaits,sim.CollisionWaits,worstExpansions});
 }
 // An unfinished frontier and zero budget must remain Pending, never become NoPath.
@@ -140,7 +115,7 @@ while(!sliced.Complete&&sliced.Hold.Length==0&&slicedTicks++<3000){watch.Restart
 Check(sliced.Complete,"512-expansion alternative finishes without Pending timeout");
 var continuous=ContinuousChecks.Run(Check);
 var macro=MacroChecks.Run(Check,out var macroInvalidation);
-var report=new{passed=true,assertions,northReturn,firstContact,corrective,restore,continuous,macro,macroInvalidation,constructionMs=construction,geometryHash=map.Hash,results,
+var report=new{passed=true,assertions,northReturn,firstContact,corrective,restore,continuous,macro,macroInvalidation,constructionMs=construction,geometryHash=map.Hash,results,encounters,
     frontierMs=new{p50=Percentile(frontierMs,.5),p95=Percentile(frontierMs,.95),p99=Percentile(frontierMs,.99),max=frontierMs.Max()},
     cloneRestoreMs=cloneMs,geometryQueriesMs=Stats(queryMs),sweptDiscMs=Stats(sweptMs),warmSearchRounds512Ms=Stats(searchMs),pendingCloneRestoreMs=Stats(pendingCloneMs),
     budget512=new{cache="fresh grid (cold first traversal)",complete=sliced.Complete,sliced.TimeUs,frontierMs=Stats(slicedTimes)},

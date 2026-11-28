@@ -190,6 +190,7 @@ namespace Aetherforge.Domain.NavigationTrial
         private int _cursor;
         private TrialPoint[] _stops;
         private bool _regroupRequested,_regrouping,_resumeAfterRegroup;
+        private bool _postMovement;
         private long _regroupUs;
         private TrialPoint[] _originalGoals=Array.Empty<TrialPoint>();
         private static readonly TrialPoint[] NorthStops = CreateStops(20.8m), SouthStops = CreateStops(6m);
@@ -272,6 +273,7 @@ namespace Aetherforge.Domain.NavigationTrial
 
         private bool PrepareTick()
         {
+            if (_postMovement) return true;
             if (Phase == 3 && MacroSelection is TrialMacroSearch selection && !selection.Choice.HasValue)
             {
                 LastExpansions = 0;
@@ -312,6 +314,7 @@ namespace Aetherforge.Domain.NavigationTrial
 
         private void FinishTick()
         {
+            if (_postMovement) return;
             if (_northReturn != null) { FinishNorthReturn(); return; }
             if(Actors.All(a=>a.Arrived))
             {

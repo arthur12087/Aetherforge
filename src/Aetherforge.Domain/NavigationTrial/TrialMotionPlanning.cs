@@ -463,7 +463,11 @@ namespace Aetherforge.Domain.NavigationTrial
                     _waitKeys[id] = 0;
                     bool reversed = a.Reversing;
                     a.Move(elapsed);
-                    if (reversed && a.Route.Count == 0 && !a.LeashReturning) Replan(a, a.Anchor);
+                    if (reversed && a.Route.Count == 0 && !a.LeashReturning)
+                    {
+                        if (_postMovement) SetNorthRoute(a,new List<TrialPoint>{a.Anchor},0);
+                        else Replan(a, a.Anchor);
+                    }
                 }
                 else if (plan.Wait[id] is string state)
                 {
@@ -473,7 +477,8 @@ namespace Aetherforge.Domain.NavigationTrial
                     if (state == "SeparationWait" || state == "Blocked")
                     {
                         long request = a.RequestKey;
-                        Recover(a, elapsed);
+                        if (_postMovement) a.BlockedUs += elapsed;
+                        else Recover(a, elapsed);
                         if (state == "SeparationWait" && a.RequestKey != request &&
                             _waitKeys[id] == request && Reservations.IndexOf(id) > 0)
                         {
