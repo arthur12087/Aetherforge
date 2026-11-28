@@ -11,6 +11,7 @@ internal static class NorthReturnChecks
             Return(grid, direction, check, evidence);
             Alternative(grid, direction, check, evidence);
         }
+        LateReturnAndNewEpisode(grid, check, evidence);
 
         var pending = new TrialSimulation(grid, TrialBranch.North) { Budget = 0 };
         pending.Advance(1500000);
@@ -18,6 +19,70 @@ internal static class NorthReturnChecks
             pending.NorthRecovery.Count == 0, "Pending path search spends no eligible recovery time");
         evidence.Add(new { scenario = "pending", pending.TimeUs, actors = pending.Actors.Select(a => new { a.Id, a.BlockedUs, a.State }) });
         return evidence;
+    }
+
+    private static void LateReturnAndNewEpisode(TrialGrid grid, Action<bool,string> check, List<object> evidence)
+    {
+        var natural = new TrialSimulation(grid);
+        while (natural.Reservations.Count < 2 && natural.TimeUs < 21000000) natural.Advance(50000);
+        check(natural.Reservations.SequenceEqual(new[] { 0, 1 }), "Repeat recovery fixture has real admissions");
+        var admitted = natural.Checkpoint();
+        natural.Advance(21850000 - natural.TimeUs);
+        check(natural.TimeUs == 21850000 && natural.Reservations.SequenceEqual(new[] { 2 }),
+            "Late T reproduction has only the final token");
+        var split = TrialSimulation.Restore(natural.Checkpoint(), grid);
+        check(natural.RequestNorthReturn(2) && split.RequestNorthReturn(2), "Late request accepted from the last occupant");
+        natural.Advance(12000000);
+        split.Advance(511417);
+        split = TrialSimulation.Restore(split.Checkpoint(), grid);
+        split.Paused = true;
+        string frozen = split.Fingerprint;
+        split.Advance(1350037);
+        check(split.Fingerprint == frozen, "Late return pauses between the release and reunion without changing its plan");
+        split.Paused = false;
+        long? firstReverse = null;
+        for (int i=0; i<220 && split.NorthReturnStage!=TrialNorthReturnStage.Returned && split.Hold.Length==0; i++)
+        {
+            split.Advance(50000);
+            if (split.ReservationDirection == -1 && !firstReverse.HasValue)
+                firstReverse = split.TimeUs;
+        }
+        check(natural.NorthReturnStage == TrialNorthReturnStage.Returned && natural.Hold.Length == 0 &&
+            split.Fingerprint == natural.Fingerprint && natural.ReservationReleases.Select(r => r.Direction).SequenceEqual(new[] { 1, -1 }) &&
+            natural.ReservationReleases[0].TimeUs < natural.NorthReunitedUs && natural.NorthReunitedUs < firstReverse,
+            "Late return progresses and replays with the original exit, reunion and reverse admission in order");
+        evidence.Add(new { scenario="late return", commandUs=21850000, firstReverse, completed=Sample("returned", natural) });
+
+        admitted.Obstructed = true;
+        admitted.Advance(2200000);
+        check(admitted.Actors[0].Recovery == 2, "First blocked episode reaches the alternative stage");
+        var first = Sample("first episode", admitted);
+        admitted.Obstructed = false;
+        var whole = admitted.Checkpoint();
+        var stopped = admitted.Actors[0].At();
+        admitted.Advance(15000);
+        long travel = TrialPoint.Length(stopped.Rounded, admitted.Actors[0].At().Rounded);
+        check(travel > 0 && travel < 100000 && admitted.Actors[0].Recovery == 2,
+            "Subthreshold movement does not rearm recovery");
+        admitted = TrialSimulation.Restore(admitted.Checkpoint(), grid);
+        admitted.Advance(335000);
+        whole.Advance(350000);
+        check(admitted.Fingerprint == whole.Fingerprint && admitted.Actors[0].BlockedUs == 0 &&
+            admitted.Actors[0].Recovery == 0, "Confirmed progress rearms the first recovery phase across partitions and restore");
+        var progress = Sample("after progress", admitted);
+        long second = admitted.TimeUs;
+        admitted = TrialSimulation.Restore(admitted.Checkpoint(), grid);
+        admitted.Obstructed = true;
+        admitted.Advance(999999);
+        check(admitted.Actors[0].Recovery == 0, "Second encounter waits one full second before replanning");
+        admitted.Advance(1);
+        check(admitted.Actors[0].Recovery == 1, "Second encounter rearms the replan threshold");
+        admitted.Advance(1000000);
+        check(admitted.Actors[0].Recovery == 2 &&
+            admitted.NorthRecovery.Any(r => r.Actor == 0 && r.Reason == "Replan" && r.TimeUs == second+1000000 && r.BlockedUs==1000000) &&
+            admitted.NorthRecovery.Any(r => r.Actor == 0 && r.Reason == "AlternativeDue" && r.TimeUs == second+2000000 && r.BlockedUs==2000000),
+            "Second encounter rearms the 1s and 2s thresholds with exact timestamps");
+        evidence.Add(new { scenario="second block after progress", first, progress, second=Sample("second episode", admitted) });
     }
 
     private static TrialSimulation Fixture(TrialGrid grid, params (TrialPoint from, TrialPoint to)[] routes)

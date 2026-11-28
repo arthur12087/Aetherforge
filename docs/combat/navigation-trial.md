@@ -209,6 +209,9 @@ travessia. O grupo termina no sentido concedido e reúne nos postos em torno de
 N3 (leste) ou N0 (oeste). Só então a arbitragem normal pode conceder o primeiro
 token no sentido oposto. A mesma regra de admissão e os testes de contato
 continuam ativos na volta. Ao terminar o retorno, **Tab** inicia outra jornada.
+Em pedidos tardios, aliados já fora do corredor podem alinhar primeiro o X
+do posto e então chegar à fila de reunião por colunas distintas, quando os
+dois trechos são certificados.
 
 A recuperação registra replanejamento em 1 s, alternativa em 2 s, reunião ou
 adiamento da reunião em 5 s e Hold em 8 s de bloqueio contabilizado. A alternativa
@@ -217,6 +220,10 @@ e sem mudar o destino. Ela parte de um centro que coincide exatamente com um
 ponto da grade lógica em micrômetros. Poses fracionárias sem desvio certificado
 conservam a rota e podem chegar a Hold. **Enter** tenta retomar após limpar a causa.
 A obstrução global sintética bloqueia também a alternativa.
+O estágio de recuperação e o limite de um segundo do retry voltam à janela
+normal do aliado após 0,10 m de avanço confirmado na rota. O checkpoint
+conserva o progresso parcial para essa decisão. Pausa e espera contínua
+conservam o estágio.
 
 ```powershell
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/Test-NavigationTrial.ps1 -SkipBuild -SkipChecks -NorthReturn -Screenshots -Interpolated -OutputDirectory artifacts/navigation/n04-return

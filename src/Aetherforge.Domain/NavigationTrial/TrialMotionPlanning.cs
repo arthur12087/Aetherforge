@@ -440,7 +440,7 @@ namespace Aetherforge.Domain.NavigationTrial
             foreach (var a in Actors)
             {
                 if (wait[a.Id] != "SeparationWait" && wait[a.Id] != "Blocked") continue;
-                long threshold = _resumed ? 1000000 : a.Recovery == 0 ? 1000000 : a.Recovery == 1 ? 2000000 : a.Recovery == 2 ? 5000000 : 8000000;
+                long threshold = a.Retrying ? 1000000 : a.Recovery == 0 ? 1000000 : a.Recovery == 1 ? 2000000 : a.Recovery == 2 ? 5000000 : 8000000;
                 if (a.BlockedUs < threshold) horizon = Math.Min(horizon, checked(TimeUs + threshold - a.BlockedUs));
             }
 

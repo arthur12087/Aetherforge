@@ -108,7 +108,17 @@ namespace Aetherforge.Domain.NavigationTrial
                     return false;
 
                 var route = keepSegment ? new List<TrialPoint> { actor.Anchor, from } : new List<TrialPoint> { from };
-                if (!Grid.Map.Segment(from, goal))
+                long exit = direction > 0 ? EastGate : WestGate;
+                var column = new TrialPoint(goal.X, from.Z);
+                // On a late request, allies already outside N can approach from
+                // the side. Align them with their slots before entering the
+                // rally row, keeping their approaches clear of the last exit.
+                if (AtOrBeyond(at, exit, direction) &&
+                    direction * (from.X - exit) >= 0 &&
+                    !column.Equals(from) && !column.Equals(goal) &&
+                    Grid.Map.Segment(from, column) && Grid.Map.Segment(column, goal))
+                    route.Add(column);
+                else if (!Grid.Map.Segment(from, goal))
                 {
                     if (AtOrBeyond(at, entry.X, direction) || !Grid.Map.Segment(from, entry) ||
                         !Grid.Map.Segment(entry, goal)) return false;

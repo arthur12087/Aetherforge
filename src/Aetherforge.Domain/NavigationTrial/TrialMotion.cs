@@ -44,6 +44,8 @@ namespace Aetherforge.Domain.NavigationTrial
 
     public sealed class TrialActor
     {
+        private const long SpeedMicrometresPerSecond = 2800000;
+        internal static readonly TrialFraction RecoveryProgressThresholdUs = new TrialFraction(100000L * 1000000, SpeedMicrometresPerSecond);
         public int Id;
         public List<TrialPoint> Route=new List<TrialPoint>();
         public int Index=1;
@@ -51,12 +53,14 @@ namespace Aetherforge.Domain.NavigationTrial
         public TrialPoint Anchor,Goal,SafeAnchor,Heading=new TrialPoint(1000000,0);
         public string State="PathPending";
         public int Recovery;
+        internal TrialFraction RecoveryProgressUs;
+        internal bool Retrying;
         public bool Reversing,ReplanTail,LeashReturning;
         internal bool ReverseFromWaypoint;
         internal bool Removed;
         public TrialSearch? Search;
         public bool Arrived => Removed || Route.Count>0 && Index>=Route.Count && !ReplanTail;
-        private TrialFraction TravelUs => new TrialFraction(TrialPoint.Length(Route[Index-1],Route[Index])*1000000, 2800000);
+        private TrialFraction TravelUs => new TrialFraction(TrialPoint.Length(Route[Index-1],Route[Index])*1000000, SpeedMicrometresPerSecond);
         public long Duration => Route.Count>Index ? TravelUs.Ceiling() : 0;
         public TrialRational At(long extra=0)
         {
@@ -88,6 +92,7 @@ namespace Aetherforge.Domain.NavigationTrial
             Heading=new TrialPoint(Route[Index].X-Route[Index-1].X,Route[Index].Z-Route[Index-1].Z);
             if(Reversing)
             {
+                RecoveryProgressUs = 0;
                 Heading=new TrialPoint(-Heading.X,-Heading.Z);SegmentUs=Math.Max(0,SegmentUs-us);
                 State="RecoveryBacktrack";
                 if(SegmentUs==0)
@@ -97,6 +102,19 @@ namespace Aetherforge.Domain.NavigationTrial
                     else {Reversing=false;ReverseFromWaypoint=false;Route.Clear();Index=1;State=LeashReturning?"LeashReturned":"PathPending";}
                 }
                 return;
+            }
+            if (Recovery > 0 || Retrying)
+            {
+                // The integer arrival tick can include a stationary fraction.
+                // Count only the analytically travelled part of this segment.
+                var remaining = TravelUs - SegmentUs;
+                RecoveryProgressUs += remaining < us ? remaining : us;
+                if (RecoveryProgressUs >= RecoveryProgressThresholdUs)
+                {
+                    Recovery = 0;
+                    RecoveryProgressUs = 0;
+                    Retrying = false;
+                }
             }
             SegmentUs+=us;
             if(SegmentUs>=Duration){Anchor=Route[Index];Index++;SegmentUs=0;}
@@ -171,7 +189,6 @@ namespace Aetherforge.Domain.NavigationTrial
         private TrialRect _leashArea;
         private int _cursor;
         private TrialPoint[] _stops;
-        private bool _resumed;
         private bool _regroupRequested,_regrouping,_resumeAfterRegroup;
         private long _regroupUs;
         private TrialPoint[] _originalGoals=Array.Empty<TrialPoint>();
@@ -422,7 +439,7 @@ namespace Aetherforge.Domain.NavigationTrial
                 if (!NorthOccupied && _northReturn == null) _regroupRequested=true;
                 if (InNorthRecovery(a)) RecordNorthRecovery(a, NorthOccupied || _northReturn != null ? "RegroupDeferred" : "Regroup");
             }
-            if(a.BlockedUs>=8000000 || (_resumed&&a.BlockedUs>=1000000))
+            if(a.BlockedUs>=8000000 || (a.Retrying&&a.BlockedUs>=1000000))
             {
                 if (Hold.Length == 0 && InNorthRecovery(a)) RecordNorthRecovery(a, Obstructed ? "ObstructedHold" : "NoProgressHold");
                 Hold="NavigationBlocked";
@@ -441,7 +458,7 @@ namespace Aetherforge.Domain.NavigationTrial
         private void ResumeOriginalGoals()
         {
             _regrouping=false;_resumeAfterRegroup=false;
-            foreach(var a in Actors){a.Goal=_originalGoals[a.Id];a.Route.Clear();a.Index=1;a.SegmentUs=0;a.BlockedUs=0;a.Recovery=0;Replan(a,a.Anchor);}
+            foreach(var a in Actors){a.Goal=_originalGoals[a.Id];a.Route.Clear();a.Index=1;a.SegmentUs=0;a.BlockedUs=0;a.Recovery=0;a.RecoveryProgressUs=0;Replan(a,a.Anchor);}
         }
         private void Replan(TrialActor a,TrialPoint from)
         {
@@ -459,8 +476,8 @@ namespace Aetherforge.Domain.NavigationTrial
                 if (selection.Reason == "BothUnavailable") return false;
                 selection.Resume(TimeUs);
             }
-            Hold="";_resumed=true;
-            foreach(var a in Actors){a.BlockedUs=0;a.PendingSince=TimeUs;}
+            Hold="";
+            foreach(var a in Actors){a.BlockedUs=0;a.PendingSince=TimeUs;a.RecoveryProgressUs=0;a.Retrying=true;}
             if(_regrouping){if(Actors.All(a=>a.Arrived))ResumeOriginalGoals();else _resumeAfterRegroup=true;}
             return true;
         }
@@ -531,6 +548,8 @@ namespace Aetherforge.Domain.NavigationTrial
             {
                 var a=Actors[i];
                 Require(a.Id==i&&a.RequestKey>0&&a.RequestKey<long.MaxValue&&a.PendingSince>=0&&a.PendingSince<=TimeUs&&a.BlockedUs>=0&&a.WaitUs>=0&&a.Recovery>=0&&a.Recovery<=3);
+                Require(a.RecoveryProgressUs>=0 && a.RecoveryProgressUs<TrialActor.RecoveryProgressThresholdUs &&
+                    (a.Recovery>0 || a.Retrying || a.RecoveryProgressUs.CompareTo(0)==0));
                 Require(a.State=="PathPending"||a.State=="Moving"||a.State=="Arrived"||a.State=="RecoveryBacktrack"||a.State=="LeashReturned"||
                     a.State=="RequestCancelled"||a.State=="NoPath"||a.State=="LeashWitness"||a.State=="ControlledDelay"||a.State=="Blocked"||
                     a.State=="LeashReturning"||a.State=="ReservationWait"||a.State=="SeparationWait"||a.State=="CohesionWait"||
@@ -568,9 +587,9 @@ namespace Aetherforge.Domain.NavigationTrial
                 if(k>0){var ahead=Actors[Reservations[k-1]].At();var p=a.At();Require(!InLane(ahead)||!InLane(p)||ReservationDirection*(ahead.X*p.D-p.X*ahead.D)>=800000*ahead.D*p.D);}
             }
         }
-        public string Fingerprint => $"{Grid.Map.Hash}:{MapGeneration}:{TimeUs}:{_inputUs}:{Phase}:{Branch}:{Hold}:{Paused}:{_cursor}:{ReservationDirection}:{string.Join(",",Reservations)}:{Budget}:{Obstructed}:{_resumed}:{LeashedActor}:{_leashArea.Id}:{DelayedActor}:{DelayUntilUs}:"+
+        public string Fingerprint => $"{Grid.Map.Hash}:{MapGeneration}:{TimeUs}:{_inputUs}:{Phase}:{Branch}:{Hold}:{Paused}:{_cursor}:{ReservationDirection}:{string.Join(",",Reservations)}:{Budget}:{Obstructed}:{LeashedActor}:{_leashArea.Id}:{DelayedActor}:{DelayUntilUs}:"+
             $"{_regroupRequested}:{_regrouping}:{_resumeAfterRegroup}:{_regroupUs}:"+string.Join(";",_originalGoals)+":"+string.Join(",",_pairBounds.Cast<long>())+":"+string.Join("|",Actors.Select(a=>$"{a.Id}:{a.At()}:{a.Heading}:{a.Goal}:{a.SafeAnchor}:{a.Index}:{a.SegmentUs}:{a.PendingSince}:{a.RequestKey}:{a.State}:{a.BlockedUs}:{a.Recovery}:{a.Reversing}:{a.ReplanTail}:{a.LeashReturning}:{a.ReverseFromWaypoint}:{a.Removed}:"+
-                a.WaitUs+":"+string.Join(";",a.Route)+":"+a.Search?.Fingerprint))+
+                $"{a.WaitUs}:{a.Retrying}:{a.RecoveryProgressUs}:"+string.Join(";",a.Route)+":"+a.Search?.Fingerprint))+
             $"|FC:{_tickMoving}:{string.Join(",",_waitUntil)}:{string.Join(",",_waitKeys)}:{string.Join(",",_intentWaitPriority)}:{string.Join(",",_pendingReservations)}:{string.Join(",",_physicalHolders)}:"+
             string.Join(";",_contacts)+":"+string.Join(";",_releases)+
             (MacroSelection == null ? "" : "|J0:" + MacroSelection.Fingerprint) +
