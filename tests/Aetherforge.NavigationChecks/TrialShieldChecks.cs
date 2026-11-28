@@ -14,6 +14,7 @@ internal static class TrialShieldChecks
         var t14 = CheckT14SharedCoreAndReplay(march, check);
         var t15 = CheckT15HeavyCadenceAndAutoShield(march, check);
         var t16 = CheckT16ReserveEmergencyAndRisk(march, check);
+        CheckT16HealImpactTie(march, check);
         return new { branch = march.Branch.ToString(), t13, t14, t15, t16 };
     }
 
@@ -361,9 +362,58 @@ internal static class TrialShieldChecks
         };
     }
 
-    private static TrialEncounter SilentAllies(TrialSimulation march, int sentryHp)
+    private static void CheckT16HealImpactTie(TrialSimulation march, Action<bool, string> check)
     {
-        var encounter = new TrialEncounter(march);
+        const long healImpact = 12160000;
+
+        var lethalTie = SetUp(lethal: true, guardHp: 50, manualAt: 160000, strikeDelay: 0);
+        var split = TrialEncounter.Restore(lethalTie.Checkpoint());
+        lethalTie.Advance(healImpact - lethalTie.TimeUs);
+        split.Advance(healImpact - split.TimeUs - 1);
+        split = PauseRestore(split, check);
+        split.Advance(1);
+        check(lethalTie.Fingerprint == split.Fingerprint,
+            $"{march.Branch}/T16: partition and pause/restore reproduce the lethal tie");
+        check(lethalTie.ShieldAtUs == healImpact && lethalTie.ShieldOrigin == TrialShieldOrigin.AutoEmergency &&
+              lethalTie.ShieldActivationSequence == 2 && lethalTie.Hp(Guard) == 50 &&
+              lethalTie.Impacts.Select(i => (i.Kind, i.AtUs, i.Delta)).SequenceEqual(new[]
+              {
+                  (TrialActionKind.Infusion, healImpact, 42),
+                  (TrialActionKind.SentryStrike, healImpact, -42)
+              }),
+            $"{march.Branch}/T16: insufficient same-time heal breaks reserve at ReadyAt and Guard survives 50->92->50 HP");
+
+        var sufficientTie = SetUp(lethal: false, guardHp: 30, manualAt: 160000, strikeDelay: 0);
+        sufficientTie.Advance(healImpact - sufficientTie.TimeUs);
+        check(sufficientTie.Hp(Guard) == 32 && sufficientTie.ShieldActivationSequence == 1 && sufficientTie.ShieldReservedForHeavy,
+            $"{march.Branch}/T16: sufficient same-time heal preserves reserve and Guard survives 30->72->32 HP");
+
+        var earlierHeal = SetUp(lethal: true, guardHp: 50, manualAt: 159999, strikeDelay: 1);
+        earlierHeal.Advance(healImpact - earlierHeal.TimeUs - 1);
+        check(earlierHeal.ShieldReadyUs == earlierHeal.TimeUs && earlierHeal.ShieldReservedForHeavy &&
+              earlierHeal.ShieldActivationSequence == 1 && earlierHeal.Hp(Guard) == 50,
+            $"{march.Branch}/T16: ready shield stays reserved until the strictly earlier heal resolves");
+        earlierHeal.Advance(2);
+        check(earlierHeal.ShieldAtUs == healImpact && earlierHeal.ShieldOrigin == TrialShieldOrigin.AutoEmergency &&
+              earlierHeal.Hp(Guard) == 50,
+            $"{march.Branch}/T16: earlier heal boundary reevaluates the remaining lethal strike");
+
+        TrialEncounter SetUp(bool lethal, int guardHp, long manualAt, long strikeDelay)
+        {
+            var encounter = SilentAllies(march, 900, lethal);
+            encounter.ConfigureHostileSchedule(2400000, 18000000, 900);
+            encounter.Advance(manualAt);
+            check(encounter.ExecuteShield("op-t16-heal-boundary").Accepted, $"{march.Branch}/T16: seed shield cooldown");
+            HpArray(encounter)[Guard] = guardHp;
+            Ready(encounter)[Support] = healImpact - 360000;
+            Ready(encounter)[Sentry] = healImpact + strikeDelay - 400000;
+            return encounter;
+        }
+    }
+
+    private static TrialEncounter SilentAllies(TrialSimulation march, int sentryHp, bool lethalSentry = false)
+    {
+        var encounter = new TrialEncounter(march, lethalSentry);
         encounter.ConfigureHostileSchedule(2400000, 6000000, sentryHp);
         var ready = Ready(encounter);
         ready[Guard] = ready[Gunner] = ready[Support] = 95000000;

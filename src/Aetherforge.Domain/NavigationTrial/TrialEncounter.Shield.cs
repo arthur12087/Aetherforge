@@ -287,7 +287,9 @@ namespace Aetherforge.Domain.NavigationTrial
             if (ShieldReservedForHeavy)
             {
                 long scheduledHeal = ScheduledGuardHealImpactUs;
-                if (!lethalSoon || lethalAt >= scheduledHeal) return;
+                // A strictly earlier heal gives us another boundary to reconsider.
+                // For a tie, the lethal forecast already accounts for the heal.
+                if (!lethalSoon || lethalAt > scheduledHeal) return;
             }
 
             string cause = lethalSoon ? $"lethal-{lethalAt}" : $"hp-{_hp[0]}";
