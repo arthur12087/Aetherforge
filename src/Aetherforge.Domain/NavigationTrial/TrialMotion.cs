@@ -225,9 +225,9 @@ namespace Aetherforge.Domain.NavigationTrial
         public void Advance(long elapsedUs)
         {
             if (elapsedUs < 0) throw new ArgumentOutOfRangeException(nameof(elapsedUs));
-            if (Paused || Hold.Length > 0 || Complete || elapsedUs == 0) return;
+            if (Paused || Hold.Length > 0 || Complete || NorthReturnStage == TrialNorthReturnStage.Returned || elapsedUs == 0) return;
             long end = checked(TimeUs + elapsedUs);
-            while (TimeUs < end && Hold.Length == 0 && !Complete)
+            while (TimeUs < end && Hold.Length == 0 && !Complete && NorthReturnStage != TrialNorthReturnStage.Returned)
             {
                 if (TimeUs % 50000 == 0)
                 {
@@ -286,6 +286,8 @@ namespace Aetherforge.Domain.NavigationTrial
                     return false;
                 }
             }
+            if (!PrepareNorthReturn()) return false;
+            if (_northAlternativePending != 0) TryNorthAlternatives();
             if(_regroupRequested){_regroupRequested=false;StartRegroup();}
             if(TimeUs%100000==0) SearchRound();
             return Hold.Length == 0;
@@ -293,6 +295,7 @@ namespace Aetherforge.Domain.NavigationTrial
 
         private void FinishTick()
         {
+            if (_northReturn != null) { FinishNorthReturn(); return; }
             if(Actors.All(a=>a.Arrived))
             {
                 if(_regrouping){if(_resumeAfterRegroup)ResumeOriginalGoals();}
@@ -333,10 +336,22 @@ namespace Aetherforge.Domain.NavigationTrial
             {
                 if(a.Search==null)continue;
                 if(a.Search.Status==TrialSearchStatus.Found && a.Route.Count==0)
-                {a.Route=new List<TrialPoint>(a.Search.Path);a.Index=1;a.SegmentUs=0;a.State="Moving";}
+                {
+                    if (!PreservesNorthPrefix(a,a.Search.Path))
+                    {
+                        a.State="Blocked";
+                        Recover(a,100000);
+                        continue;
+                    }
+                    a.Route=new List<TrialPoint>(a.Search.Path);a.Index=1;a.SegmentUs=0;a.State="Moving";
+                }
                 else if(a.Search.Status==TrialSearchStatus.Found && a.ReplanTail && a.Index<=a.Route.Count)
                 {
-                    a.Route=a.Route.Take(a.Index+1).Concat(a.Search.Path.Skip(1)).ToList();a.ReplanTail=false;
+                    if (PreservesNorthPrefix(a,a.Search.Path))
+                        a.Route=a.Route.Take(a.Index+1).Concat(a.Search.Path.Skip(1)).ToList();
+                    else
+                        a.Search=null; // The confirmed forward prefix remains usable.
+                    a.ReplanTail=false;
                 }
                 else if(a.Search.Status==TrialSearchStatus.Pending && TimeUs-a.PendingSince>=2000000)
                 {Hold="NavigationBudgetExceeded";return;}
@@ -388,15 +403,30 @@ namespace Aetherforge.Domain.NavigationTrial
             {
                 a.Recovery=1;a.State="RecoveryReplan";
                 if(a.Index<a.Route.Count){Replan(a,a.Route[a.Index]);a.ReplanTail=true;}
+                if (InNorthRecovery(a)) RecordNorthRecovery(a, "Replan");
             }
             if(a.BlockedUs>=2000000 && a.Recovery==1)
             {
                 a.Recovery=2;a.State="RecoveryAlternative";
-                if(a.Index<a.Route.Count&&a.SegmentUs>0&&!Reservations.Contains(a.Id))a.Reversing=true;
+                if (InNorthRecovery(a))
+                {
+                    _northAlternativePending |= 1 << a.Id;
+                    RecordNorthRecovery(a, "AlternativeDue");
+                }
+                else if(a.Index<a.Route.Count && a.SegmentUs>0 && !Reservations.Contains(a.Id) && !_physicalHolders.Contains(a.Id) &&
+                    TrialPoint.Length(a.Anchor,a.At().Rounded)<=MaximumNorthDetour)a.Reversing=true;
             }
             if(a.BlockedUs>=5000000 && a.Recovery==2)
-            {a.Recovery=3;a.State="RecoveryRegroup";if(Reservations.Count==0)_regroupRequested=true;}
-            if(a.BlockedUs>=8000000 || (_resumed&&a.BlockedUs>=1000000))Hold="NavigationBlocked";
+            {
+                a.Recovery=3;a.State="RecoveryRegroup";
+                if (!NorthOccupied && _northReturn == null) _regroupRequested=true;
+                if (InNorthRecovery(a)) RecordNorthRecovery(a, NorthOccupied || _northReturn != null ? "RegroupDeferred" : "Regroup");
+            }
+            if(a.BlockedUs>=8000000 || (_resumed&&a.BlockedUs>=1000000))
+            {
+                if (Hold.Length == 0 && InNorthRecovery(a)) RecordNorthRecovery(a, Obstructed ? "ObstructedHold" : "NoProgressHold");
+                Hold="NavigationBlocked";
+            }
         }
         private void StartRegroup()
         {
@@ -445,6 +475,8 @@ namespace Aetherforge.Domain.NavigationTrial
             c._contacts=new List<TrialMovementContact>(_contacts);
             c._pendingReservations=new List<int>(_pendingReservations);c._releases=new List<TrialReservationRelease>(_releases);
             c._physicalHolders=new List<int>(_physicalHolders);
+            c._northReturn=_northReturn?.Copy();
+            c._northRecovery=new List<TrialNorthRecovery>(_northRecovery);
             return c;
         }
         public static TrialSimulation Restore(TrialSimulation checkpoint,TrialGrid grid,long generation=1) {
@@ -478,6 +510,22 @@ namespace Aetherforge.Domain.NavigationTrial
             Require(_contacts.All(c=>c.PublishedUs>0&&c.PublishedUs<=TimeUs&&c.Actor>=0&&c.Actor<3&&c.RequestKey>0&&
                 c.Cause.Blocked&&c.Proposal.SafeThroughUs==c.PublishedUs-1));
             Require(_releases.All(r=>r.TimeUs>=0&&r.TimeUs<=TimeUs&&Math.Abs(r.Direction)==1&&r.Actor>=0&&r.Actor<3));
+            Require(_northAlternativePending>=0&&_northAlternativePending<(1<<Actors.Length));
+            Require(_northRecovery.All(r=>r.TimeUs>=0&&r.TimeUs<=TimeUs&&r.BlockedUs>=0&&
+                Math.Abs(r.Direction)<=1&&(!r.Actor.HasValue||r.Actor>=0&&r.Actor<Actors.Length)));
+            if (_northReturn is NorthReturn returning)
+            {
+                Require(Branch==TrialBranch.North && Math.Abs(returning.Direction)==1 &&
+                    returning.Requests>0 && returning.Requests<(1<<Actors.Length) &&
+                    returning.Stage>=TrialNorthReturnStage.FinishingCrossing && returning.Stage<=TrialNorthReturnStage.Returned &&
+                    returning.RequestedUs>=0 && returning.RequestedUs<=TimeUs);
+                Require(returning.Stage==TrialNorthReturnStage.FinishingCrossing
+                    ? !returning.ReunitedUs.HasValue && (!NorthOccupied || ReservationDirection==returning.Direction)
+                    : returning.ReunitedUs>=returning.RequestedUs && returning.ReunitedUs<=TimeUs &&
+                      (!NorthOccupied || ReservationDirection==-returning.Direction));
+                if(returning.Stage==TrialNorthReturnStage.Returned)
+                    Require(returning.LegInstalled&&!NorthOccupied&&Actors.All(a=>a.Arrived));
+            }
             MacroSelection?.Validate(Grid,Actors,Phase,Branch,TimeUs,Hold,Reservations.Count);
             for(int i=0;i<3;i++)
             {
@@ -525,6 +573,8 @@ namespace Aetherforge.Domain.NavigationTrial
                 a.WaitUs+":"+string.Join(";",a.Route)+":"+a.Search?.Fingerprint))+
             $"|FC:{_tickMoving}:{string.Join(",",_waitUntil)}:{string.Join(",",_waitKeys)}:{string.Join(",",_intentWaitPriority)}:{string.Join(",",_pendingReservations)}:{string.Join(",",_physicalHolders)}:"+
             string.Join(";",_contacts)+":"+string.Join(";",_releases)+
-            (MacroSelection == null ? "" : "|J0:" + MacroSelection.Fingerprint);
+            (MacroSelection == null ? "" : "|J0:" + MacroSelection.Fingerprint) +
+            (_northReturn==null&&_northAlternativePending==0&&_northRecovery.Count==0 ? "" :
+                $"|N04:{_northReturn}:{_northAlternativePending}:"+string.Join(";",_northRecovery));
     }
 }

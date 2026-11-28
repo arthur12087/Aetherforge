@@ -8,6 +8,7 @@ try
 void Check(bool value,string message){assertions++;if(!value)throw new Exception(message);}
 var watch=Stopwatch.StartNew();var map=new TrialMap();var grid=new TrialGrid(map);
 double construction=watch.Elapsed.TotalMilliseconds;
+var northReturn=NorthReturnChecks.Run(grid,Check);
 var firstContact=FirstContactChecks.Run(grid,Check);
 var corrective=CorrectiveChecks.Run(grid,Check);
 var restore=RestoreChecks.Run(grid,Check);
@@ -139,7 +140,7 @@ while(!sliced.Complete&&sliced.Hold.Length==0&&slicedTicks++<3000){watch.Restart
 Check(sliced.Complete,"512-expansion alternative finishes without Pending timeout");
 var continuous=ContinuousChecks.Run(Check);
 var macro=MacroChecks.Run(Check,out var macroInvalidation);
-var report=new{passed=true,assertions,firstContact,corrective,restore,continuous,macro,macroInvalidation,constructionMs=construction,geometryHash=map.Hash,results,
+var report=new{passed=true,assertions,northReturn,firstContact,corrective,restore,continuous,macro,macroInvalidation,constructionMs=construction,geometryHash=map.Hash,results,
     frontierMs=new{p50=Percentile(frontierMs,.5),p95=Percentile(frontierMs,.95),p99=Percentile(frontierMs,.99),max=frontierMs.Max()},
     cloneRestoreMs=cloneMs,geometryQueriesMs=Stats(queryMs),sweptDiscMs=Stats(sweptMs),warmSearchRounds512Ms=Stats(searchMs),pendingCloneRestoreMs=Stats(pendingCloneMs),
     budget512=new{cache="fresh grid (cold first traversal)",complete=sliced.Complete,sliced.TimeUs,frontierMs=Stats(slicedTimes)},

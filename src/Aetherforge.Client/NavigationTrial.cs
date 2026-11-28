@@ -26,6 +26,7 @@ public partial class NavigationTrial : Node
     private readonly List<object> _restoreTiming=new();
     private string _output="";
     private bool _automated,_compact,_captureBusy,_finished,_checking,_finishing,_checkpointVerified,_interpolated,_transitionsVerified;
+    private bool _northReturnCheck;
     private float _minimumBodyMargin=float.MaxValue,_minimumQuadMargin=float.MaxValue;
     private float _maximumGroundExtent,_maximumRequiredExtent;
     private int _lastPhase=-1,_frame;
@@ -41,6 +42,7 @@ public partial class NavigationTrial : Node
             _automated=args.Contains("--trial-check");_compact=args.Contains("--compact");
             _interpolated=args.Contains("--interpolated");
             _allyCheck=args.Contains("--ally-check");
+            _northReturnCheck=args.Contains("--trial-north-return");
             _lethalSentry=args.Contains("--ally-lethal");
             _clipFrames=args.Contains("--ally-clip-frames");
             UsePrimitiveActors|=args.Contains("--trial-primitives");
@@ -131,6 +133,9 @@ public partial class NavigationTrial : Node
         if(k.Keycode==Key.R&&_checkpoint!=null)RestoreState(_checkpoint);
         if(k.Keycode==Key.Tab){Bind(new TrialSimulation(_grid,_model.Branch==TrialBranch.North?TrialBranch.South:TrialBranch.North));_checkpoint=null;}
         if(k.Keycode==Key.F&&!_model.Paused)_encounter?.TryShield();
+        if(k.Keycode==Key.T)
+            foreach(int id in _model.Reservations) _model.RequestNorthReturn(id);
+        if(k.Keycode==Key.Enter&&!_model.Paused)_model.Resume();
     }
     public override void _Process(double delta)
     {
@@ -154,17 +159,30 @@ public partial class NavigationTrial : Node
                 ? selection.Choice?.ToString() ?? $"J0 {selection.Reason}"
                 : _model.Branch.ToString();
             _status.Text=$"C3-A  {branch}  fornalha-c1/r1  t={_model.TimeUs/1e6:0.00}s  fase={_model.Phase}  {_model.Hold}\n"+
-                $"{string.Join(" / ",_model.Actors.Select(a=>a.State))}  reserva=[{string.Join(',',_model.Reservations)}]  Space pausa · C checkpoint · R restore · Tab N/S";
+                $"{string.Join(" / ",_model.Actors.Select(a=>a.State))}  reserva=[{string.Join(',',_model.Reservations)}]  Espaço pausa · C/R checkpoint · Tab N/S";
+            if(_model.NorthReturnStage!=TrialNorthReturnStage.None)
+                _status.Text+=$" · N: {_model.NorthReturnStage}";
             _indicator.Text=$"viewport {_viewport.Size.X}×{_viewport.Size.Y} · extensão {_rig.Extent:0.00}m · "+
                 (_rig.ObjectiveOffscreen?$"Objetivo fora do quadro: {_rig.ObjectiveDirection} · {_model.Actors[0].Goal}":"Objetivo enquadrado")+
                 (_rig.OffscreenAllies.Length>0?$" · Placa fora: {string.Join(',',_rig.OffscreenAllies)}":"");
             if(!UsePrimitiveActors)UpdateAllyOverlay();
+            if(_model.Hold.Length>0)_indicator.Text+=" · Enter retoma";
+            else if(_model.Reservations.Count>0&&_model.NorthReturnStage==TrialNorthReturnStage.None)_indicator.Text+=" · T retorna pelo N";
             if(_automated&&!_captureBusy&&!_checking&&!_finishing)
             {
                 string? label=null;
                 if(_model.Phase!=_lastPhase){_lastPhase=_model.Phase;label="phase-"+_lastPhase;}
                 if(_checkpoint==null&&(_model.Reservations.Count>=2||_model.Branch==TrialBranch.South&&_model.Phase==5))
-                {_checkpoint=MeasureRestore("corridor");_ = ExerciseCheckpoint();return;}
+                {
+                    if(_northReturnCheck)
+                        foreach(int id in _model.Reservations.Take(2))
+                            if(!_model.RequestNorthReturn(id))throw new InvalidOperationException("Expected occupied corridor return request");
+                    _checkpoint=MeasureRestore("corridor");_ = ExerciseCheckpoint();return;
+                }
+                if(_northReturnCheck&&_model.NorthReunitedUs.HasValue&&_captures.Add("return-reunion"))
+                {
+                    MeasureRestore("return-reunion");_ = Capture("return-reunion");return;
+                }
                 if(_allyCheck&&_encounter!=null)
                 {
                     if(DriveEncounterCheck())return;
@@ -174,7 +192,8 @@ public partial class NavigationTrial : Node
                     label=CorridorCapture() ?? label;
                 if(label!=null&&_captures.Add(label)){_ = Capture(label);return;}
                 if(_model.Hold.Length>0)throw new InvalidOperationException(_model.Hold);
-                if(_model.Complete&&(_encounter==null||_encounter.Finished))_ = Finish();
+                if((_model.Complete&&(_encounter==null||_encounter.Finished))||
+                    _model.NorthReturnStage==TrialNorthReturnStage.Returned)_ = Finish();
                 else if(_clipFrames) _ = RecordClipFrame();
                 if(_frame>7000)throw new InvalidOperationException("Pilot did not complete");
             }
@@ -240,6 +259,7 @@ public partial class NavigationTrial : Node
                 viewport=new[]{_viewport.Size.X,_viewport.Size.Y},extent=_rig.Extent,
                 _rig.ObjectiveOffscreen,_rig.OffscreenAllies,_rig.OffscreenBodies,reservations=_model.Reservations.ToArray(),
                 pendingReservations=_model.PendingReservations.ToArray(),contacts=_model.Contacts.Count,releases=_model.ReservationReleases.Count,
+                northReturn=_model.NorthReturnStage.ToString(),_model.NorthReunitedUs,_model.ReservationDirection,
                 allies=AllyEvidence(), encounter=EncounterEvidence(),
                 actors=_model.Actors.Select(a=>new{a.Id,x=a.At().MetresX,z=a.At().MetresZ,a.Index,a.State}).ToArray()});
             _samples.Add(new{geometry=label,_rig.MinBodyEdgePixels,_rig.MinQuadEdgePixels,_rig.BodyVertexCount,_rig.QuadVertexCount,_rig.BindCount,
@@ -258,6 +278,9 @@ public partial class NavigationTrial : Node
     {
         var journeyFrames=_frames.ToList();var journeyNavigation=_navigation.ToList();var journeyCamera=_cameraTimes.ToList();
         if(_allyCheck)RequireEncounterCoverage();
+        if(_northReturnCheck&&(_model.NorthReturnStage!=TrialNorthReturnStage.Returned||
+            !_model.ReservationReleases.Select(r=>r.Direction).SequenceEqual(new[]{1,-1})))
+            throw new InvalidOperationException("North ordered return did not finish");
         if(_offscreenBodyFrames>0||_offscreenPlateFrames>0||_minimumBodyMargin<TrialGroupCamera.MarginPixels-.01f||_minimumQuadMargin<TrialGroupCamera.MarginPixels-.01f)
             throw new InvalidOperationException($"Group framing clipped bodies={_offscreenBodyFrames}, plates={_offscreenPlateFrames}");
         _finishing=true;_checking=true;
@@ -301,7 +324,7 @@ public partial class NavigationTrial : Node
             workingSet=Process.GetCurrentProcess().WorkingSet64,managedMemory=GC.GetTotalMemory(false),
             checkpointVerified=_checkpointVerified,transitionsVerified=_transitionsVerified,_offscreenPlateFrames,_offscreenBodyFrames,_minimumBodyMargin,_minimumQuadMargin,requiredMargin=TrialGroupCamera.MarginPixels,
             geometryMethod=UsePrimitiveActors?"primitive mesh bounds and camera-facing Label3D quads":"reviewed wrapper animation envelopes and camera-facing Label3D quads",
-            allyCheck=_allyCheck,allyChecks=_allyEvidence,_maximumGroundExtent,_maximumRequiredExtent,viewport=new[]{_viewport.Size.X,_viewport.Size.Y},frames=Stats(journeyFrames),navigation=Stats(journeyNavigation),camera=Stats(journeyCamera),wallSeconds=_wall.Elapsed.TotalSeconds,
+            allyCheck=_allyCheck,allyChecks=_allyEvidence,northReturnCheck=_northReturnCheck,_maximumGroundExtent,_maximumRequiredExtent,viewport=new[]{_viewport.Size.X,_viewport.Size.Y},frames=Stats(journeyFrames),navigation=Stats(journeyNavigation),camera=Stats(journeyCamera),wallSeconds=_wall.Elapsed.TotalSeconds,
             navigationAndPresentation=Stats(combined),routeNavigationAndPresentation=Stats(_routeFrames>0?combined.Take(_routeFrames).ToList():combined),
             restoreTiming=_restoreTiming,
             _model.Grid.Map.Hash,samples=_samples},new JsonSerializerOptions{WriteIndented=true}));

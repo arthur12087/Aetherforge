@@ -201,6 +201,32 @@ da célula, pausa, retomada e amostragem do ponto intermediário. As sondas
 de N exercitam os dois sentidos, saída e morte no mesmo instante, ocupante
 remanescente e folga impedida pelo ator que acabou de sair.
 
+### N04 · recuperação e retorno pedido em N
+
+Com aliados admitidos, **T** envia o pedido de retorno pelos tokens vigentes.
+O domínio aceita os pedidos pelo ID do aliado e combina os pedidos da mesma
+travessia. O grupo termina no sentido concedido e reúne nos postos em torno de
+N3 (leste) ou N0 (oeste). Só então a arbitragem normal pode conceder o primeiro
+token no sentido oposto. A mesma regra de admissão e os testes de contato
+continuam ativos na volta. Ao terminar o retorno, **Tab** inicia outra jornada.
+
+A recuperação registra replanejamento em 1 s, alternativa em 2 s, reunião ou
+adiamento da reunião em 5 s e Hold em 8 s de bloqueio contabilizado. A alternativa
+local verifica pernas laterais certificadas, com até 1,5 m de comprimento adicional
+e sem mudar o destino. Ela parte de um centro que coincide exatamente com um
+ponto da grade lógica em micrômetros. Poses fracionárias sem desvio certificado
+conservam a rota e podem chegar a Hold. **Enter** tenta retomar após limpar a causa.
+A obstrução global sintética bloqueia também a alternativa.
+
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/Test-NavigationTrial.ps1 -SkipBuild -SkipChecks -NorthReturn -Screenshots -Interpolated -OutputDirectory artifacts/navigation/n04-return
+```
+
+O smoke gráfico usa o percurso N automático e pedidos com dois tokens. Nas
+verificações de domínio, `northReturn` em `checks.json` inclui o percurso real
+para leste, o espelho para oeste, pausa/restore e replay no pedido, ocupação,
+reunião e Hold, e o desvio útil nos dois portais diante de um corpo vivo parado.
+
 ### Calibração e limites para revisão
 
 O orçamento inicial de 8.192 expansões foi medido: uma fronteira fria excedeu
@@ -212,14 +238,13 @@ máscara/grade aparece separado. Não prometer 30/60 FPS pelo orçamento lógico
 
 O ensaio torna explícitas estas diferenças que exigem revisão antes de C3-B:
 
-- A escolha macro cobre a janela em J0. Recuperação com retorno automático
-  ordenado depois de entrar em N pertence ao próximo recorte.
+- A escolha macro cobre a janela em J0. O retorno ordenado em N usa os corredores
+  e postos cotados do ensaio. Uma falha sem continuação certificada mantém Hold.
 - A sonda de morte usa retirada autoritativa direta no timestamp da fixture.
   Impacto, HP, cancelamento de ação do morto e feedback pertencem à integração
   de combate. O resíduo terminal histórico R71-1 continua registrado.
-- A recuperação recua no máximo o segmento atual, menor que 0,15 m; não implementa
-  ainda seleção geral de posto alternativo em até 1,5 m. A reunião está implementada
-  fora do corredor; em N bloqueado preserva direção e entra em Hold.
+- O desvio de N usa candidatos locais e retorno ao destino. Postos alternativos
+  de combate e seleção de contorno após uma falha geral continuam pendentes.
 - Checkpoints são clones em memória no mesmo grafo; rejeitam hash/geração ou
   instância divergente. Não são DTO persistente nem migração de save.
 - Máscara de navegação do ensaio usa os três raios aliados de 0,35 m. A consulta

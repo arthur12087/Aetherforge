@@ -1,8 +1,9 @@
-param([switch]$Screenshots,[switch]$South,[switch]$Compact,[switch]$SkipChecks,[switch]$SkipBuild,[switch]$Interpolated,[string]$OutputDirectory='artifacts/navigation/render',[switch]$North,[switch]$Allies,[switch]$Lethal,[switch]$Primitives,[switch]$ClipFrames)
+param([switch]$Screenshots,[switch]$South,[switch]$Compact,[switch]$SkipChecks,[switch]$SkipBuild,[switch]$Interpolated,[string]$OutputDirectory='artifacts/navigation/render',[switch]$North,[switch]$Allies,[switch]$Lethal,[switch]$Primitives,[switch]$ClipFrames,[switch]$NorthReturn)
 $ErrorActionPreference='Stop'
 if($North -and $South){throw 'Choose one explicit branch'}
 if(($Lethal -and !$Allies) -or ($Allies -and $Primitives)){throw 'Select a compatible trial mode'}
 if($ClipFrames -and (!$Allies -or !$Screenshots -or !$Interpolated)){throw 'Clip frames require an interpolated graphical ally smoke'}
+if($NorthReturn -and ($South -or $Allies)){throw 'North return requires the isolated North navigation journey'}
 . (Join-Path $PSScriptRoot 'Environment.ps1')
 $qa=Join-Path $projectRoot $OutputDirectory
 New-Item -ItemType Directory -Force $qa | Out-Null
@@ -36,6 +37,7 @@ if($Allies){$arguments+='--ally-check'}
 if($Lethal){$arguments+='--ally-lethal'}
 if($Primitives){$arguments+='--trial-primitives'}
 if($ClipFrames){$arguments+='--ally-clip-frames'}
+if($NorthReturn){$arguments+='--trial-north-return'}
 $child=Start-Process $godotRuntimeExe -ArgumentList $arguments -WorkingDirectory $projectRoot -WindowStyle Hidden -PassThru -RedirectStandardOutput (Join-Path $qa 'runtime.log') -RedirectStandardError (Join-Path $qa 'runtime.err.log')
 $null=$child.Handle
 try{
@@ -52,6 +54,7 @@ try{
     $completed=@($render.samples | Where-Object label -eq 'complete')
     $expectedBranch=if($South){'South'}else{'North'}
     if($completed.Count -ne 1 -or $completed[0].branch -ne $expectedBranch){throw 'Unexpected navigation branch'}
+    if($NorthReturn -and (!$render.northReturnCheck -or $completed[0].northReturn -ne 'Returned')){throw 'Missing directed N04 journey'}
     if(!$North -and !$South -and $completed[0].macro.Reason -ne 'LowerReferenceCost'){throw 'Missing automatic J0 selection'}
     Write-Host 'NAVIGATION TRIAL RENDER PASS'
 }finally{if(!$child.HasExited){Stop-Process -Id $child.Id}}
