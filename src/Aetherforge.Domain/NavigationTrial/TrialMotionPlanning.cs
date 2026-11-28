@@ -408,6 +408,23 @@ namespace Aetherforge.Domain.NavigationTrial
                 }
             }
 
+            // An admitted follower can violate the lane gap and disk clearance
+            // on the same cell. Diagnose its rejected intent against the chosen
+            // trajectories while leaving the movement and token masks intact.
+            long firstCell = checked(TimeUs + 1);
+            for (int i = 1; i < Reservations.Count; i++)
+            {
+                int id = Reservations[i];
+                if (!Includes(eligible, id) || Includes(chosen, id) || causes[id] != null) continue;
+                int withFollower = chosen | (1 << id);
+                if (Reserve(withFollower, firstCell, out _)) continue;
+                var cause = Query(withFollower, firstCell);
+                if (!cause.Contacts.Any(contact => contact.Kind == TrialContactKind.Pair &&
+                    (contact.FirstActor == id || contact.SecondActor == id))) continue;
+                causes[id] = cause;
+                horizon = firstCell;
+            }
+
             if ((chosen & entering) == 0 && entering != 0 && causes.Any(cause => cause != null))
                 retryAt = Math.Max(retryAt, horizon);
             foreach (int id in order)
@@ -453,7 +470,19 @@ namespace Aetherforge.Domain.NavigationTrial
                     a.State = state;
                     if (state == "SeparationWait" || state == "ReservationWait" || state == "CohesionWait")
                         a.WaitUs = checked(a.WaitUs + elapsed);
-                    if (state == "SeparationWait" || state == "Blocked") Recover(a, elapsed);
+                    if (state == "SeparationWait" || state == "Blocked")
+                    {
+                        long request = a.RequestKey;
+                        Recover(a, elapsed);
+                        if (state == "SeparationWait" && a.RequestKey != request &&
+                            _waitKeys[id] == request && Reservations.IndexOf(id) > 0)
+                        {
+                            // The recovery search changes the key while the
+                            // admitted follower still has the same blocked intent.
+                            _waitKeys[id] = a.RequestKey;
+                            _waitUntil[id] = 0;
+                        }
+                    }
                 }
             }
 
@@ -475,7 +504,7 @@ namespace Aetherforge.Domain.NavigationTrial
                         var a = Actors[id];
                         if (_waitKeys[id] != a.RequestKey)
                         {
-                            _contacts.Add(new TrialMovementContact(until, a, plan.Proposal!, cause));
+                            _contacts.Add(new TrialMovementContact(until, a, plan.Proposal ?? cause, cause));
                             CollisionWaits++;
                         }
                         _waitUntil[id] = plan.RetryAt;

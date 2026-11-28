@@ -321,5 +321,76 @@ internal static class FirstContactChecks
             "FC-11F the exited actor still blocks the next cell geometrically");
         evidence.Add(new { id = "FC-11F", release = blocked.ReservationReleases.Single().TimeUs,
             contact = blocked.Contacts.Single().PublishedUs, admitted = blocked.Reservations, pending = blocked.PendingReservations });
+
+        foreach (int direction in new[] { 1, -1 })
+            foreach (long lateral in new[] { 0L, 200000L })
+                AdmittedFollower(grid, check, evidence, direction, lateral);
+    }
+
+    private static void AdmittedFollower(TrialGrid grid, Action<bool, string> check, List<object> evidence, int direction, long lateral)
+    {
+        // GAMELAB-84: the stationary leader is exactly 800,000 µm ahead at K.
+        const long mid = 27000000, z = 20800000, k = 89290, recovery = 1000000, persistent = 1100001;
+        string id = $"FC-11 admitted follower {direction}/{lateral}";
+        bool physical = lateral == 0;
+        var leader = new TrialPoint(mid + 250012 * direction, z + lateral);
+        var stop = new TrialRational(new TrialPoint(mid - 549988 * direction, z));
+        var support = new TrialPoint(mid - 5700000 * direction, z);
+        TrialSimulation New() => Fixture(grid, TrialBranch.North,
+            (new TrialPoint(mid + 250000 * direction, leader.Z), leader),
+            (new TrialPoint(mid - 800000 * direction, z), new TrialPoint(mid + 800000 * direction, z)),
+            (support, support));
+        bool LaneUnchanged(TrialSimulation sim) => sim.ReservationDirection == direction &&
+            sim.Reservations.SequenceEqual(new[] { 0, 1 }) && sim.PendingReservations.Count == 0 &&
+            sim.ReservationReleases.Count == 0;
+
+        var bulk = New();
+        bulk.Advance(k + persistent);
+        var split = New();
+        split.Advance(33333);
+        split.Advance(k - 33334);
+        split = TrialSimulation.Restore(split.Checkpoint(), grid);
+        split.Advance(1);
+        check(split.TimeUs == k && split.PresentationPosition(1).SamePosition(stop) &&
+            split.Contacts.Count == 0 && split.Actors[1].BlockedUs == 0 && LaneUnchanged(split), $"{id}: safe prefix at K");
+
+        split.Paused = true;
+        split = TrialSimulation.Restore(split.Checkpoint(), grid);
+        string paused = split.Fingerprint;
+        split.Advance(2987351);
+        check(split.Fingerprint == paused, $"{id}: pause at K adds no clock debt or contact");
+        split.Paused = false;
+        split.Advance(1);
+        var opening = split.Contacts.SingleOrDefault();
+        check(split.TimeUs == k + 1 && split.PresentationPosition(1).SamePosition(stop) &&
+            split.AppliedPosition(1, new TrialFraction(2 * k + 1, 2)).SamePosition(stop) &&
+            LaneUnchanged(split), $"{id}: applied pose and lane at K+1");
+        check(split.Actors[1].State == (physical ? "SeparationWait" : "ReservationWait") &&
+            split.Actors[1].BlockedUs == (physical ? 1 : 0), $"{id}: wait classification at K+1");
+        check(physical ? opening?.PublishedUs == k + 1 && opening.Actor == 1 &&
+            opening.Position.SamePosition(stop) && opening.Proposal.SafeThroughUs == k &&
+            opening.Proposal.FirstInvalidUs == k + 1 && opening.Cause.Contacts.Single().Kind == TrialContactKind.Pair
+            : opening == null, $"{id}: one Pair only for the physical contact");
+
+        split = TrialSimulation.Restore(split.Checkpoint(), grid);
+        split.Advance(recovery - 2);
+        check(split.Actors[1].WaitUs == recovery - 1 && split.Actors[1].BlockedUs == (physical ? recovery - 1 : 0) &&
+            split.Actors[1].Recovery == 0, $"{id}: charges exactly the elapsed blocked time before recovery");
+        split.Advance(1);
+        check(split.Actors[1].BlockedUs == (physical ? recovery : 0) &&
+            split.Actors[1].Recovery == (physical ? 1 : 0), $"{id}: recovery only at the physical wait threshold");
+        split = TrialSimulation.Restore(split.Checkpoint(), grid);
+        split.Advance(41731);
+        split.Advance(persistent - recovery - 41731);
+        var follower = split.Actors[1];
+        check(split.Fingerprint == bulk.Fingerprint && LaneUnchanged(split) && follower.At().SamePosition(stop),
+            $"{id}: bulk and partitioned replay agree after recovery boundary");
+        check(follower.WaitUs == persistent && (physical ? follower.BlockedUs >= persistent : follower.BlockedUs == 0) &&
+            split.Contacts.Count == (physical ? 1 : 0), $"{id}: persistent wait with no duplicate opening");
+        evidence.Add(new { id = "FC-11-admitted-follower", direction, lateral, safeUs = k, position = stop.ToString(),
+            publishedUs = opening?.PublishedUs, contact = opening?.Cause.Contacts.Single().ToString(),
+            split.TimeUs, follower.State, follower.BlockedUs, follower.WaitUs, follower.Recovery,
+            contacts = split.Contacts.Count, admitted = split.Reservations, pending = split.PendingReservations,
+            split.ReservationDirection });
     }
 }
