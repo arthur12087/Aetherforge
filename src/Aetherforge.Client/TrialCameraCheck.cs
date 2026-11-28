@@ -49,7 +49,7 @@ public partial class TrialCameraCheck : Node
             var args=OS.GetCmdlineUserArgs();_natural=args.Contains("--camera-natural");_wide=args.Contains("--camera-wide");_before=args.Contains("--camera-before");
             foreach(string a in args){if(a.StartsWith("--evidence="))_output=a[11..];if(a.StartsWith("--video="))_video=a[8..];if(a.StartsWith("--tag="))_tag=a[6..];}
             Directory.CreateDirectory(_output);
-            _trial=new NavigationTrial();AddChild(_trial);_trial.SetProcess(false);
+            _trial=new NavigationTrial{UsePrimitiveActors=true};AddChild(_trial);_trial.SetProcess(false);
             for(int i=0;i<5;i++){await NextFrame();Present(0);}
             if(_wide)WideViewport();
             ReadGeometry();Present(0);Measure("start");await Draw();Capture("start");

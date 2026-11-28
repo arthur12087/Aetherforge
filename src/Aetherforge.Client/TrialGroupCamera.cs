@@ -4,7 +4,7 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 
-// Presentation only. Fit the geometry actually drawn, including yaw and billboard quads.
+// Presentation only. Fit the authored animation envelope and billboard quads.
 public sealed class TrialGroupCamera
 {
     private Vector3 _focus;
@@ -28,20 +28,24 @@ public sealed class TrialGroupCamera
     public Vector3 Focus=>_focus;
     public float RequiredExtent { get; private set; }
     public void Reset(){_bound=false;}
-    public void Update(Camera3D camera,TrialSimulation model,Node3D[] actors,Vector2I viewport,double dt)
+    internal (Vector3 focus, float extent, bool bound) Checkpoint() => (_focus, _extent, _bound);
+    internal void Restore((Vector3 focus, float extent, bool bound) state) => (_focus, _extent, _bound) = state;
+    public void Update(Camera3D camera,TrialSimulation model,Node3D[] actors,Vector2I viewport,double dt,Vector3? threat=null,
+        bool experimentalFit=false)
     {
         if(_geometry.Count==0)
         {
             var pending=new List<(Node3D node,Vector3[] vertices,bool plate,int actor)>();
             for(int i=0;i<actors.Length;i++)foreach(var child in actors[i].GetChildren())
             {
-                // Eight corners enclose the COMPLETE mesh, including the rotating weapon.
-                // The directed check independently projects the actual triangle vertices.
-                if(child is MeshInstance3D mesh)
+                if(child is Node3D node &&
+                    (node.HasMeta("framing_aabb") || node is MeshInstance3D))
                 {
-                    var box=mesh.Mesh.GetAabb();var corners=new Vector3[8];
+                    var box=node.HasMeta("framing_aabb") ? node.GetMeta("framing_aabb").AsAabb()
+                        : ((MeshInstance3D)node).Mesh.GetAabb();
+                    var corners=new Vector3[8];
                     for(int k=0;k<8;k++)corners[k]=box.Position+new Vector3((k&1)==0?0:box.Size.X,(k&2)==0?0:box.Size.Y,(k&4)==0?0:box.Size.Z);
-                    pending.Add((mesh,corners,false,i));
+                    pending.Add((node,corners,false,i));
                 }
                 if(child is Label3D label)
                 {
@@ -60,7 +64,7 @@ public sealed class TrialGroupCamera
         float minV=all.Min(p=>basis.Y.Dot(p)),maxV=all.Max(p=>basis.Y.Dot(p));
         var positions=actors.Select(a=>a.GlobalPosition).ToArray();
         Vector3 center=new((positions.Min(p=>p.X)+positions.Max(p=>p.X))/2,0,(positions.Min(p=>p.Z)+positions.Max(p=>p.Z))/2);
-        var objective=new Vector3(model.Actors[0].Goal.X/1e6f,0,model.Actors[0].Goal.Z/1e6f);
+        var objective=threat ?? new Vector3(model.Actors[0].Goal.X/1e6f,0,model.Actors[0].Goal.Z/1e6f);
         Vector3 lead=objective-center;if(lead.Length()>1)lead=lead.Normalized();center+=lead;
         bool binding=!_bound;
         if(binding){_focus=center;_bound=true;BindCount++;}
@@ -84,7 +88,9 @@ public sealed class TrialGroupCamera
         if(binding)_extent=target;
         else if(!model.Paused)_extent=Mathf.Lerp(_extent,target,1-Mathf.Exp(-4*(float)dt));
         // Safety takes effect immediately; discretionary zoom/follow remains smoothed.
-        _extent=Mathf.Clamp(Mathf.Max(_extent,fit),8,14);
+        // Only the isolated 640x180 experiment can extend its ground budget
+        // for an authored rig envelope. The wide diagnostic still uses 14 m.
+        _extent=Mathf.Clamp(Mathf.Max(_extent,fit),8,experimentalFit?Mathf.Max(14,fit):14);
         float height=_extent/factor,width=height*aspect;
         float mu=width*MarginPixels/viewport.X,mv=height*MarginPixels/viewport.Y;
         float u0=maxU+mu-width/2,u1=minU-mu+width/2,v0=maxV+mv-height/2,v1=minV-mv+height/2;

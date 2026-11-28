@@ -1,6 +1,8 @@
-param([switch]$Screenshots,[switch]$South,[switch]$Compact,[switch]$SkipChecks,[switch]$SkipBuild,[switch]$Interpolated,[string]$OutputDirectory='artifacts/navigation/render',[switch]$North)
+param([switch]$Screenshots,[switch]$South,[switch]$Compact,[switch]$SkipChecks,[switch]$SkipBuild,[switch]$Interpolated,[string]$OutputDirectory='artifacts/navigation/render',[switch]$North,[switch]$Allies,[switch]$Lethal,[switch]$Primitives,[switch]$ClipFrames)
 $ErrorActionPreference='Stop'
 if($North -and $South){throw 'Choose one explicit branch'}
+if(($Lethal -and !$Allies) -or ($Allies -and $Primitives)){throw 'Select a compatible trial mode'}
+if($ClipFrames -and (!$Allies -or !$Screenshots -or !$Interpolated)){throw 'Clip frames require an interpolated graphical ally smoke'}
 . (Join-Path $PSScriptRoot 'Environment.ps1')
 $qa=Join-Path $projectRoot $OutputDirectory
 New-Item -ItemType Directory -Force $qa | Out-Null
@@ -30,6 +32,10 @@ if($South){$arguments+='--south'}
 if($North){$arguments+='--north'}
 if($Compact){$arguments+='--compact'}
 if($Interpolated){$arguments+='--interpolated'}
+if($Allies){$arguments+='--ally-check'}
+if($Lethal){$arguments+='--ally-lethal'}
+if($Primitives){$arguments+='--trial-primitives'}
+if($ClipFrames){$arguments+='--ally-clip-frames'}
 $child=Start-Process $godotRuntimeExe -ArgumentList $arguments -WorkingDirectory $projectRoot -WindowStyle Hidden -PassThru -RedirectStandardOutput (Join-Path $qa 'runtime.log') -RedirectStandardError (Join-Path $qa 'runtime.err.log')
 $null=$child.Handle
 try{
@@ -42,6 +48,7 @@ try{
     }
     $render=Get-Content (Join-Path $qa 'render.json') -Raw | ConvertFrom-Json
     if(!$render.passed -or !$render.checkpointVerified -or !$render.transitionsVerified){throw 'Missing navigation smoke JSON evidence'}
+    if($Allies -and (!$render.allyCheck -or !($render.allyChecks | Where-Object pauseRestoreReplay))){throw 'Missing ally transition evidence'}
     $completed=@($render.samples | Where-Object label -eq 'complete')
     $expectedBranch=if($South){'South'}else{'North'}
     if($completed.Count -ne 1 -or $completed[0].branch -ne $expectedBranch){throw 'Unexpected navigation branch'}

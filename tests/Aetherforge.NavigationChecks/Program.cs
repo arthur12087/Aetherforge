@@ -77,6 +77,32 @@ foreach(var branch in new[]{TrialBranch.North,TrialBranch.South})
     Check(checkpointed&&pending,"Checkpoint and Pending exercised");
     Check(branch!=TrialBranch.North || sawCorridor&&sim.PeakReservations>=2,"Sequential admission permits multiple corridor members");
     Check(sim.Reservations.Count==0,"Reservations released after final exit");
+    var encounter = new TrialEncounter(sim);
+    encounter.Advance(639999);
+    Check(encounter.Action(0)?.ImpactUs == 640000 && encounter.Hp(TrialEncounter.Sentry) == 240,
+        "Guard windup leaves HP unchanged until the last microsecond");
+    var windup = encounter.Checkpoint();
+    encounter.Advance(1);
+    Check(encounter.Hp(TrialEncounter.Sentry) == 218 && encounter.Impacts.Single().AtUs == 640000,
+        "Guard contact authorizes exactly one HP change at ImpactUs");
+    encounter.Advance(1960000);
+    Check(encounter.Hp(0) == 100 && encounter.Impacts.Any(i => i.Kind == TrialActionKind.Infusion && i.AtUs == 1760000),
+        "Infusion restores the sentry wound at its own impact");
+    Check(encounter.TryShield() && !encounter.TryShield(), "Shield consumes readiness once");
+    encounter.Advance(10000000);
+    Check(encounter.Won && encounter.Finished && encounter.Impacts.Any(i => i.Kind == TrialActionKind.SentryStrike &&
+        i.AtUs == 3800000 && i.Before - i.After == 14), "Encounter finishes after recovering from the shielded impact");
+    windup.Advance(17);
+    windup.Advance(1960000 - 16);
+    Check(windup.TryShield(), "Replay accepts the same shield command");
+    foreach (long chunk in new[] { 15003L, 578348L, 9406649L }) windup.Advance(chunk);
+    Check(windup.TimeUs == encounter.TimeUs && windup.Impacts.SequenceEqual(encounter.Impacts),
+        "Partitions from windup checkpoint preserve the combat timeline");
+    var lethal = new TrialEncounter(sim,true);
+    lethal.Advance(20000000);
+    Check(lethal.Won && lethal.Finished && lethal.Hp(0) == 0 &&
+        !lethal.Impacts.Any(i => i.Source == 0 && i.AtUs >= 1400000 || i.Kind == TrialActionKind.Infusion && i.Target == 0),
+        "Lethal damage stops future guard actions and rules out resurrection by infusion");
     results.Add(new{branch=branch.ToString(),sim.TimeUs,ticks,minimumSeparation,sim.PeakReservations,sim.CohesionWaits,sim.CollisionWaits,worstExpansions});
 }
 // An unfinished frontier and zero budget must remain Pending, never become NoPath.
