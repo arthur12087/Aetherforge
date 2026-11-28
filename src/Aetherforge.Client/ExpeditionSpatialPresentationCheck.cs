@@ -50,6 +50,8 @@ public partial class ExpeditionSpatialPresentationCheck : Node
 
             if (!_fixtureOnly) await CheckRoute();
             await CheckFeedback();
+            Require(_differences.Count == 0, string.Join(" | ", _differences.Take(4)));
+            _verified.Add("29-D and 30-B visible throughout all 20 active samples");
         }
         catch (Exception ex)
         {
@@ -194,25 +196,26 @@ public partial class ExpeditionSpatialPresentationCheck : Node
         var resumed = Step(0, "29-idempotent");
         Check(resumed.Feedback.Count == 0 && _cues.Count == 0, "Re-sampling consumes no cue or effect twice");
 
-        if (!Stage.Hud.SpatialNumbers().Any(n => n.Id == ally && n.Visible))
-            _differences.Add("29-C fixture: the +36 stays active with party VFX but is not visible in the first sample.");
-        bool visible = Stage.Hud.SpatialNumbers().Any(n => n.Id == fresh && n.Visible);
-        if (!visible) _differences.Add("30-A fixture: the fresh -10 is active but not visible in the first sample.");
+        (int Id, int Actor, string Text)[] feedback = [(fresh, 3, "−10"), (kill, 4, "−1"), (ally, 0, "+36")];
+        CheckNumberCoverage("30-B frame 0", feedback);
         for (int f = 1; f <= 20; f++)
         {
             // A retained, authored fixture uses the actual lifecycle clock,
             // while the battle decision phase remains outside this short window.
             var frame = Step(.033333, "30-window-" + f);
+            if (f < 20) CheckNumberCoverage($"30-B frame {f}", feedback);
             if (f == 9)
             {
                 Sim.Paused = true;
                 var paused = Step(.2, "30-window-paused");
                 Require(paused.VisualUs == frame.VisualUs, "30-B pause does not age numbers");
+                CheckNumberCoverage("30-B paused", feedback);
                 Sim.Paused = false;
             }
             if (f is 9 or 19) await Capture("30-window-" + f);
         }
-        Check(Stage.Hud.SpatialNumbers().All(n => n.Id != fresh && n.Id != ally), "30-B feedback expires at 650 ms");
+        Check(Stage.Hud.SpatialNumbers().All(n => n.Id != fresh && n.Id != kill && n.Id != ally),
+            "30-B feedback expires at 650 ms");
 
         for (int i = 0; i < 300; i++)
             Emit("ActionResolved", 1, 3, ExpeditionActionProfile.Gunner, 100, 90);
@@ -255,15 +258,33 @@ public partial class ExpeditionSpatialPresentationCheck : Node
             settled.All(e => e.Kind != "ActionReleased") && _cues.Count == 1 && _cues[0].Cue == "metal",
             "Scheduler tie: first lethal impact cancels due ranged action at the same microsecond");
         int lethal = settled[0].Id;
-        Require(Stage.Hud.SpatialNumbers().Any(n => n.Id == lethal && n.Actor == 3),
-            "29-D matching lethal −10 reaches the first enemy HUD");
+        (int Id, int Actor, string Text)[] feedback = [(lethal, 3, "−10")];
+        CheckNumberCoverage("29-D frame 0", feedback);
         await Capture("scheduled-tie");
         for (int frame = 1; frame <= 20; frame++)
         {
             Step(.033333, $"29-D-lethal-{frame}");
+            if (frame < 20) CheckNumberCoverage($"29-D frame {frame}", feedback);
             if (frame is 9 or 19) await Capture($"29-D-lethal-{frame}");
         }
         Check(Stage.Hud.SpatialNumbers().All(n => n.Id != lethal), "29-D lethal −10 sampled and expired on the same 650 ms window");
+    }
+
+    private void CheckNumberCoverage(string sample, (int Id, int Actor, string Text)[] expected)
+    {
+        var numbers = Stage.Hud.SpatialNumbers().ToArray();
+        foreach (var target in expected)
+        {
+            var number = numbers.SingleOrDefault(n => n.Id == target.Id);
+            var safe = new Rect2(Vector2.One * BrassUi.S(6), Stage.Hud.Size - Vector2.One * BrassUi.S(12));
+            bool visible = number.Actor == target.Actor && number.Identity != 0 &&
+                number.Identity == Stage.EnemyIdentity(target.Actor) && number.Text == target.Text &&
+                number.Visible && number.Rect.HasArea() && safe.Encloses(number.Rect) &&
+                number.Placement is not ("no-safe-space" or "ambiguous-target") &&
+                numbers.All(other => other.Id == number.Id || !other.Visible || !number.Rect.Intersects(other.Rect));
+            if (!visible)
+                _differences.Add($"{sample}: {target.Text} for actor {target.Actor} (event {target.Id}): {number.Placement ?? "missing"}");
+        }
     }
 
     private void CheckRetreatControl()
@@ -369,6 +390,9 @@ public partial class ExpeditionSpatialPresentationCheck : Node
             plates = ((Array)Field(type, "_actors").GetValue(hud)!).Cast<object>().Select((p, i) => new
             {
                 actor = i, head = RectOf((Rect2)Field(p.GetType(), "Head").GetValue(p)!),
+                health = Field(p.GetType(), "Health").GetValue(p),
+                vitalRect = RectOf((Rect2)Field(p.GetType(), "Rect").GetValue(p)!),
+                nameRect = RectOf((Rect2)Field(p.GetType(), "NameRect").GetValue(p)!),
                 name = Field(p.GetType(), "ShownName").GetValue(p),
                 identity = Field(p.GetType(), "Identity").GetValue(p),
                 visible = Field(p.GetType(), "Visible").GetValue(p)

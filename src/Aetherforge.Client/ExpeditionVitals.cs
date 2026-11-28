@@ -11,7 +11,8 @@ using System.Globalization;
 public partial class ExpeditionVitals : Control
 {
     private const int ActorLimit = 5, NumberLimit = 10;
-    private const int LegacyNumberCandidates = 20, SpatialNumberCandidates = 32;
+    private const int LegacyNumberCandidates = 20;
+    private const int SpatialStationaryCandidate = LegacyNumberCandidates + 4;
     private const double NumberLife = .65;
     private ExpeditionSimulation _simulation = null!;
     private Camera3D _camera = null!;
@@ -312,10 +313,13 @@ public partial class ExpeditionVitals : Control
     {
         if (!_safe.Encloses(rect)) return false;
         for (int i = 0; i < ActorLimit; i++)
-            if (_actors[i].Projected && rect.Intersects(_actors[i].Head)) return false;
+            if (ProtectsHead(_actors[i]) && rect.Intersects(_actors[i].Head)) return false;
         for (int i = 0; i < _occupiedCount; i++) if (rect.Intersects(_occupied[i])) return false;
         return true;
     }
+
+    // A fallen actor still owns its feedback anchor. Its upright head rectangle no longer blocks the HUD.
+    private bool ProtectsHead(ActorPlate plate) => plate.Projected && (_spatial == null || plate.Health > 0);
 
     private void Reserve(Rect2 rect) => _occupied[_occupiedCount++] = rect.Grow(U(3));
 
@@ -339,11 +343,16 @@ public partial class ExpeditionVitals : Control
         var plate = _actors[index];
         if (!plate.Projected || plate.Health <= 0 || plate.Boss) return;
         var size = new Vector2(U(plate.Enemy ? 56 : 76), U(18));
-        for (int lift = 0; lift < 3; lift++)
+        int overheadRows = _spatial == null ? 3 : 2;
+        for (int lift = 0; lift < overheadRows; lift++)
         {
             var rect = new Rect2(plate.Anchor.X - size.X / 2, plate.Anchor.Y - U(5) - size.Y - lift * U(22), size.X, size.Y);
-            if (!Fits(rect)) continue;
+            if (!Fits(_spatial == null ? rect : rect.Grow(U(3)))) continue;
             plate.Rect = rect; plate.Visible = true; Reserve(rect); return;
+        }
+        if (_spatial != null && TrySpatialSideChannel(index, size, plate.Anchor.Y - size.Y / 2, out var side))
+        {
+            plate.Rect = side; plate.Visible = true; Reserve(side);
         }
     }
 
@@ -460,7 +469,8 @@ public partial class ExpeditionVitals : Control
         bool ambiguous = false;
         int previous = number.Candidate;
         if (previous >= 0 && Accept(previous, true)) return true;
-        for (int candidate = 0; candidate < (_spatial == null ? LegacyNumberCandidates : SpatialNumberCandidates); candidate++)
+        int candidateCount = _spatial == null ? LegacyNumberCandidates : SpatialStationaryCandidate + 1;
+        for (int candidate = 0; candidate < candidateCount; candidate++)
             if (Accept(candidate, false)) return true;
         number.Candidate = -1;
         number.Placement = ambiguous ? "ambiguous-target" : "no-safe-space";
@@ -474,7 +484,7 @@ public partial class ExpeditionVitals : Control
             _occupied[_occupiedCount++] = reservation;
             number.Travel = travel; number.Reservation = reservation; number.Rise = rise;
             number.Candidate = candidate; number.Visible = true;
-            number.Placement = candidate >= LegacyNumberCandidates ? "stationary-side" : "placed";
+            number.Placement = candidate == SpatialStationaryCandidate ? "stationary-side" : "placed";
             float age = Math.Clamp((float)((PresentationElapsed - number.At) / NumberLife), 0, 1);
             number.Rect = new Rect2(travel.Position + Vector2.Down * (rise * (1 - age)),
                 new Vector2(travel.Size.X, travel.Size.Y - rise));
@@ -487,17 +497,25 @@ public partial class ExpeditionVitals : Control
     {
         var actor = _actors[number.Actor];
         var size = new Vector2(number.Measure.X + U(23), Line(_strong, _numberSize) + U(4));
-        rise = candidate < 14 ? U(14) : 0;
-        if (candidate >= LegacyNumberCandidates)
+        bool risingAbove = candidate is >= LegacyNumberCandidates and < SpatialStationaryCandidate;
+        rise = candidate < 14 || risingAbove ? U(14) : 0;
+        if (candidate == SpatialStationaryCandidate)
         {
-            // Three stationary rows beside the head, nearest valid channel first.
+            if (keep) travel = number.Travel;
+            else if (!TrySpatialSideChannel(number.Actor, size, actor.Anchor.Y - size.Y * .65f, out travel))
+            {
+                reservation = default;
+                ambiguous = false;
+                return false;
+            }
+        }
+        else if (risingAbove)
+        {
             int side = candidate - LegacyNumberCandidates;
-            bool right = (side & 1) == 0;
-            float gap = U((side & 2) == 0 ? 6 : 20);
-            float x = right ? actor.Head.End.X + gap : actor.Head.Position.X - size.X - gap;
-            float row = (side / 4) switch { 1 => -22, 2 => 22, _ => 0 };
-            float y = actor.Anchor.Y - size.Y * .65f + U(row);
-            travel = new Rect2(x, y, size.X, size.Y);
+            bool right = ((side % 2 == 0) == number.Heal);
+            float x = right ? actor.Head.End.X + U(6) : actor.Head.Position.X - size.X - U(6);
+            float y = actor.Anchor.Y - U(5) - size.Y - (side / 2) * (size.Y + U(5));
+            travel = new Rect2(x, y - rise, size.X, size.Y + rise);
         }
         else if (candidate < 8)
         {
@@ -527,22 +545,105 @@ public partial class ExpeditionVitals : Control
         reservation = travel.Grow(U(3));
         ambiguous = false;
         if (!Fits(reservation)) return false;
+        bool sideChannel = _spatial != null && (candidate < 8 || candidate >= LegacyNumberCandidates);
         if ((candidate is >= 8 and < LegacyNumberCandidates && !OwnsHorizontalBand(number.Actor, travel)) ||
-            (candidate >= LegacyNumberCandidates && !OwnsSideChannel(number.Actor, travel))) { ambiguous = true; return false; }
+            (sideChannel && !OwnsSideChannel(number.Actor, travel, rise))) { ambiguous = true; return false; }
         // No interpolation through protected regions when the actor/camera moves. If the
         // swept envelope is blocked, search again and snap to a currently safe candidate.
         return !keep || !number.Reservation.HasArea() || Fits(number.Reservation.Merge(reservation));
     }
 
-    private bool OwnsSideChannel(int target, Rect2 rect)
+    private bool TrySpatialSideChannel(int target, Vector2 size, float preferredY, out Rect2 channel)
+    {
+        var actor = _actors[target];
+        float padding = U(3), clearance = U(.02f);
+        float bestCost = float.PositiveInfinity;
+        var best = default(Rect2);
+        PlaceInColumn(actor.Head.End.X + padding + clearance);
+        PlaceInColumn(actor.Head.Position.X - size.X - padding - clearance);
+        for (int i = 0; i < ActorLimit; i++)
+            if (ProtectsHead(_actors[i])) TryAdjacentColumns(_actors[i].Head);
+        for (int i = 0; i < _occupiedCount; i++) TryAdjacentColumns(_occupied[i]);
+
+        channel = best;
+        return channel.HasArea();
+
+        void TryAdjacentColumns(Rect2 obstacle)
+        {
+            PlaceInColumn(obstacle.End.X + padding + clearance);
+            PlaceInColumn(obstacle.Position.X - size.X - padding - clearance);
+        }
+
+        void PlaceInColumn(float x)
+        {
+            if (x - padding < _safe.Position.X || x + size.X + padding > _safe.End.X) return;
+            bool right = x > actor.Anchor.X;
+            float nearEdgeX = right ? x : x + size.X;
+            float gap = right ? nearEdgeX - actor.Head.End.X : actor.Head.Position.X - nearEdgeX;
+            if (gap < padding || gap > U(96) || gap >= bestCost) return;
+            float minY = _safe.Position.Y + padding, maxY = _safe.End.Y - size.Y - padding;
+            if (!ClipToOwnedRows(target, nearEdgeX, size.Y, clearance, ref minY, ref maxY)) return;
+            Consider(Math.Clamp(preferredY, minY, maxY));
+            // In a fixed column, the closest free row is the preferred row or an edge of an obstacle.
+            for (int i = 0; i < ActorLimit; i++)
+                if (ProtectsHead(_actors[i])) ConsiderEdges(_actors[i].Head);
+            for (int i = 0; i < _occupiedCount; i++) ConsiderEdges(_occupied[i]);
+
+            void ConsiderEdges(Rect2 obstacle)
+            {
+                if (x - padding >= obstacle.End.X || x + size.X + padding <= obstacle.Position.X) return;
+                Consider(obstacle.End.Y + padding + clearance);
+                Consider(obstacle.Position.Y - size.Y - padding - clearance);
+            }
+
+            void Consider(float y)
+            {
+                if (y < minY || y > maxY) return;
+                float cost = Math.Abs(y - preferredY) + gap;
+                if (cost >= bestCost) return;
+                var rect = new Rect2(x, y, size.X, size.Y);
+                if (!Fits(rect.Grow(padding)) || !OwnsSideChannel(target, rect)) return;
+                best = rect;
+                bestCost = cost;
+            }
+        }
+    }
+
+    private bool ClipToOwnedRows(int target, float edgeX, float height, float clearance, ref float minY, ref float maxY)
+    {
+        var anchor = _actors[target].Anchor;
+        for (int i = 0; i < ActorLimit; i++)
+        {
+            if (i == target || !_actors[i].Projected) continue;
+            var other = _actors[i].Anchor;
+            var axis = anchor - other;
+            var midpoint = (anchor + other) / 2;
+            float horizontal = (edgeX - midpoint.X) * axis.X;
+            // The perpendicular bisector bounds the rows whose near edge is closer to this actor.
+            if (axis.Y > 0) minY = Math.Max(minY, midpoint.Y - height / 2 - horizontal / axis.Y + clearance);
+            else if (axis.Y < 0) maxY = Math.Min(maxY, midpoint.Y - height / 2 - horizontal / axis.Y - clearance);
+            else if (horizontal <= 0) return false;
+        }
+        return minY <= maxY;
+    }
+
+    private bool OwnsSideChannel(int target, Rect2 rect, float rise = 0)
     {
         var anchor = _actors[target].Anchor;
         var nearEdge = new Vector2(rect.Position.X > anchor.X ? rect.Position.X : rect.End.X, rect.GetCenter().Y);
-        float distance = anchor.DistanceSquaredTo(nearEdge);
-        for (int i = 0; i < ActorLimit; i++)
-            if (i != target && _actors[i].Projected && _actors[i].Anchor.DistanceSquaredTo(nearEdge) <= distance)
-                return false;
-        return true;
+        if (rise == 0) return IsClosest(nearEdge);
+        // Each ownership boundary is linear along the rise. Both ends must belong to the same target.
+        var halfRise = Vector2.Down * (rise / 2);
+        return IsClosest(nearEdge - halfRise) && IsClosest(nearEdge + halfRise);
+
+        bool IsClosest(Vector2 point)
+        {
+            float distance = anchor.DistanceSquaredTo(point);
+            for (int i = 0; i < ActorLimit; i++)
+                if (i != target && _actors[i].Projected && _actors[i].Anchor.DistanceSquaredTo(point) <= distance)
+                    return false;
+            return true;
+        }
     }
 
     private bool OwnsHorizontalBand(int target, Rect2 rect)
