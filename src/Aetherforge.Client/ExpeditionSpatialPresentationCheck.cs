@@ -58,6 +58,7 @@ public partial class ExpeditionSpatialPresentationCheck : Node
             await CheckImpactFeel();
             Require(_differences.Count == 0, string.Join(" | ", _differences.Take(4)));
             _verified.Add("29-D and 30-B visible throughout all 20 active samples");
+            await CheckPoseContinuity();
         }
         catch (Exception ex)
         {
@@ -74,7 +75,7 @@ public partial class ExpeditionSpatialPresentationCheck : Node
             cpu = OS.GetProcessorName(), platform = OS.GetVersion(), uiScale = BrassUi.Scale,
             root = SizeOf(GetWindow().Size), stage = SizeOf(Stage.RenderSize),
             requestedCadenceUs = Graphical ? 100_000 : 50_000,
-            restoreMs = _restoreMs,
+            restoreMs = _restoreMs, poseContinuity = _continuity,
             all = Metrics(_frames), navigation = Metrics(_frames.Where(f => f.Phase == "March")),
             combat = Metrics(_frames.Where(f => f.Phase == "Combat")),
             impact = ImpactReport(), frames = _frames, trace = _trace

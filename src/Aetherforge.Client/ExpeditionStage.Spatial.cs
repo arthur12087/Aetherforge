@@ -114,7 +114,7 @@ public partial class ExpeditionStage
         {
             if (entry.Kind == "ActionResolved" && entry.Spatial is { EffectiveAmount: > 0 } impact &&
                 impact.Action?.Profile != ExpeditionActionProfile.Infusion)
-                Actor(entry.Target)?.OnEvent(impact.IsLethal ? "kill" : "hurt", impact.AtUs / 1e6);
+                Actor(entry.Target)?.OnSpatialImpact(impact);
         }
         // Hit-stops must exist before the poses of their impact frame are sampled.
         _feel.RegisterStops(batch.Feedback);
