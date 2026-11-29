@@ -1,4 +1,5 @@
 using Godot;
+using Aetherforge.Domain;
 using System;
 using System.Collections.Generic;
 
@@ -9,11 +10,13 @@ public partial class ExpeditionActor : Node3D
     public string Kind { get; private set; } = "guard";
     public string CurrentPose { get; private set; } = "idle";
     public float Height { get; private set; } = 2.1f;
-    public Vector3 AimPoint => GlobalPosition + Vector3.Up * Height * .64f;
-    public Vector3 Muzzle => _weapon != null ? _weapon.GlobalPosition + new Vector3(_enemy ? -.55f : .7f, 0, 0)
+    public Vector3 AimPoint => _rig?.Aim.GlobalPosition ?? (GlobalPosition + Vector3.Up * Height * .64f);
+    internal Vector3 HeadPoint => _rig?.Head.GlobalPosition ?? (GlobalPosition + Vector3.Up * Height);
+    public Vector3 Muzzle => _rig?.Muzzle.GlobalPosition ?? (_weapon != null ? _weapon.GlobalPosition + GlobalBasis * new Vector3(_enemy ? -.55f : .7f, 0, 0)
         : Kind == "watcher" ? _head.GlobalPosition + Vector3.Left * .16f
-        : Kind == "drone" ? _torso.GlobalPosition + new Vector3(-.12f, -.44f, -.06f) : AimPoint;
+        : Kind == "drone" ? _torso.GlobalPosition + new Vector3(-.12f, -.44f, -.06f) : AimPoint);
 
+    private TrialAllyVisual? _rig;
     private ExpeditionGeometry _g = null!;
     private Node3D _visual = null!, _torso = null!, _head = null!, _weapon = null!, _leftArm = null!, _rightArm = null!, _leftForearm = null!, _rightForearm = null!;
     private readonly List<Node3D> _hips = new();
@@ -29,10 +32,17 @@ public partial class ExpeditionActor : Node3D
     private int _seed;
     private float _attackReach;
 
-    internal void Build(ExpeditionGeometry geometry, string kind, int seed)
+    internal void Build(ExpeditionGeometry geometry, string kind, int seed, bool spatial = false)
     {
         _g = geometry; Kind = kind; _seed = seed;
         _enemy = kind != "guard" && kind != "gunner" && kind != "healer";
+        if (spatial && !_enemy)
+        {
+            _rig = new TrialAllyVisual(this, seed);
+            _rig.Reset(this, Vector3.Zero, 0);
+            Height = _rig.Head.Position.Y;
+            return;
+        }
         _visual = Pivot(this, "Visual", Vector3.Zero);
         // Enemy models use the same local forward (+X), then face the expedition.
         if (_enemy) _visual.Rotation = new Vector3(0, Mathf.Pi, 0);
@@ -441,6 +451,29 @@ public partial class ExpeditionActor : Node3D
         foreach (var mesh in _meshes) mesh.MaterialOverlay = null;
         _flashing = false; Visible = true;
     }
+
+    internal void PoseSpatial(ExpeditionSpatialActor actor, Vector3 at, long visualUs,
+        bool alive, long shieldAt, bool snap)
+    {
+        float heading = actor.Heading * Mathf.Pi / 180000;
+        if (_rig != null)
+        {
+            float yaw = -heading - Mathf.Pi / 2;
+            if (snap) _rig.Reset(this, at, yaw);
+            _rig.PresentSpatial(this, at, yaw, visualUs, actor, alive, shieldAt, _hurtAt, _deathAt);
+            CurrentPose = _rig.Pose.Clip;
+            return;
+        }
+        Position = at;
+        Rotation = new Vector3(0, -heading - Mathf.Pi, 0);
+        if (actor.Action is { } action && !actor.ActionCancelled)
+            _attackAt = action.StartedAtUs / 1e6;
+        else _attackAt = -100;
+        Pose(visualUs / 1e6, 0, actor.Moving, alive, false, snap && _deathAt < 0);
+    }
+
+    internal (Aabb Bounds, Transform3D Transform)? SpatialFraming => _rig == null
+        ? null : (_rig.FramingBounds, _rig.Root.GlobalTransform);
 
     /// <summary>Absolute sampled poses: neither wall time nor delta advances an animation.</summary>
     public void Pose(double elapsed, double distance, bool marching, bool alive, bool shielded, bool settled = false)

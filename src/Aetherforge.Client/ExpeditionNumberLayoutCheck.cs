@@ -321,7 +321,7 @@ public partial class ExpeditionNumberLayoutCheck : Node
         ClearNumbers();
         int eventId = 20000;
         ExpeditionEvent Event(int target, string kind, double time) => (ExpeditionEvent)Activator.CreateInstance(typeof(ExpeditionEvent), Flags, null,
-            new object[] { ++eventId, kind, 0, target, 10f, time, "GAMELAB-30 synthetic presentation pool fixture" }, null)!;
+            new object?[] { ++eventId, kind, 0, target, 10f, time, "GAMELAB-30 synthetic presentation pool fixture", null }, null)!;
         for (int target = 0; target < 5; target++)
         { Call(Hud, "AddNumber", Event(target, "hurt", at)); Call(Hud, "AddNumber", Event(target, "heal", at)); }
         Require(Numbers.Count(x => F<bool>(x, "Active")) == 10, "pool reaches ten entries");

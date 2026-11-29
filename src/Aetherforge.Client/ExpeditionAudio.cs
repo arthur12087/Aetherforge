@@ -13,12 +13,14 @@ public partial class ExpeditionAudio : Node
     private int _lastEvent, _voice;
     private double _lastTime, _nextStep;
     public bool Muted { get; private set; }
+    internal Action<int, string, bool>? SpatialCueObserved { get; set; }
 
     public void Bind(ExpeditionSimulation simulation) => _simulation = simulation;
 
     public override void _Ready()
     {
         if (DisplayServer.GetName() == "headless") { SetProcess(false); SetProcessUnhandledKeyInput(false); return; }
+        if (_simulation.Ruleset == ExpeditionRuleset.SpatialC2) SetProcess(false);
         _clips["rifle"] = Make(.24, (t, n) => n * Math.Exp(-t * 45) * .8 + Math.Sin(t * 510) * Math.Exp(-t * 25) * .3);
         _clips["metal"] = Make(.22, (t, n) => (Math.Sin(t * 2100) + Math.Sin(t * 3390) * .4 + n * .4) * Math.Exp(-t * 26) * .25);
         _clips["heal"] = Make(.64, (t, n) => (Math.Sin(2 * Math.PI * 330 * t) + .3 * Math.Sin(2 * Math.PI * 495 * t)) * Math.Sin(Math.PI * t / .64) * Math.Exp(-t * 3) * .22);
@@ -64,6 +66,35 @@ public partial class ExpeditionAudio : Node
         {
             _nextStep = _simulation.Elapsed + .42;
             if (!Muted) Play("step", -27);
+        }
+    }
+
+    internal void Present(PresentationBatch batch, Func<int, bool> shouldPlay)
+    {
+        if (_room != null) _room.StreamPaused = Muted || batch.Frozen;
+        foreach (var voice in _voices)
+        {
+            if (batch.Reset) voice.Stop();
+            voice.StreamPaused = Muted || batch.Frozen;
+        }
+        if (batch.Frozen || batch.Rebuilding) return;
+        foreach (var e in batch.Feedback)
+        {
+            if (!shouldPlay(e.Id)) continue;
+            string? cue = e.Kind switch
+            {
+                "ActionStarted" when e.Spatial?.Action?.Profile == ExpeditionActionProfile.ForemanHeavy => "steam",
+                "ActionReleased" => "rifle",
+                "ShieldActivated" => "shield",
+                "heal" => "heal",
+                "ActionResolved" when e.Spatial is { EffectiveAmount: > 0 } impact =>
+                    impact.Action?.Profile == ExpeditionActionProfile.Infusion ? "heal" : "metal",
+                _ => null
+            };
+            if (cue == null) continue;
+            bool submitted = !Muted && _voices.Count > 0;
+            if (submitted) Play(cue, cue == "rifle" ? -15 : -20);
+            SpatialCueObserved?.Invoke(e.Id, cue, submitted);
         }
     }
 
