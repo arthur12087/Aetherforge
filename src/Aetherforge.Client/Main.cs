@@ -74,7 +74,7 @@ public partial class Main : Node
                     int.TryParse(dimensions[1], out int height) && width is >= 480 and <= 1600 && height is >= 100 and <= 450
                     ? new Vector2I(width, height) : null;
                 _expedition.ConfigureSpatialTest(_options.ContainsKey("spatial-prepared"), stage);
-                _expedition.SpatialManualClock = _options.ContainsKey("spatial-presentation-check");
+                _expedition.SpatialManualClock = _options.ContainsKey("spatial-presentation-check") || _options.ContainsKey("spatial-audio-check");
             }
             AddChild(_expedition);
             _expedition.DetailedHud = _options.ContainsKey("hud-details");
@@ -115,6 +115,12 @@ public partial class Main : Node
             {
                 var check = new ExpeditionSpatialPresentationCheck();
                 check.Bind(_expedition, Option("ui-captures", "user://spatial-evidence"), Option("spatial-fixture", "") == "only");
+                AddChild(check);
+            }
+            if (spatial && _options.ContainsKey("spatial-audio-check"))
+            {
+                var check = new ExpeditionAudioCheck();
+                check.Bind(_expedition, Option("ui-captures", "user://audio-evidence"));
                 AddChild(check);
             }
             if (_options.ContainsKey("presentation-check"))
