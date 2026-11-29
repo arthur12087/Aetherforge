@@ -30,6 +30,7 @@ public partial class ExpeditionActor : Node3D
     private bool _enemy, _flashing;
     private double _attackAt = -100, _hurtAt = -100, _healAt = -100, _shieldAt = -100, _deathAt = -1;
     private int _seed;
+    private string _hurtClip = "hurt";
     private float _attackReach;
 
     internal void Build(ExpeditionGeometry geometry, string kind, int seed, bool spatial = false)
@@ -440,6 +441,19 @@ public partial class ExpeditionActor : Node3D
         }
     }
 
+    /// <summary>Spatial impact on this actor: hurt or kill plus a reaction clip
+    /// proportional to the blow (heavy windup, strong hit, light hit).</summary>
+    internal void OnSpatialImpact(ExpeditionSpatialEvent impact)
+    {
+        OnEvent(impact.IsLethal ? "kill" : "hurt", impact.AtUs / 1e6);
+        _hurtClip = impact.Action?.Profile switch
+        {
+            ExpeditionActionProfile.ForemanHeavy => "hurt_heavy",
+            ExpeditionActionProfile.Foreman or ExpeditionActionProfile.Sentry => "hurt_head",
+            _ => "hurt"
+        };
+    }
+
     public void AimAttack(Vector3 target)
     {
         _attackReach = Mathf.Clamp(Mathf.Abs(target.X - GlobalPosition.X) - .85f, 0, 4.2f);
@@ -447,7 +461,7 @@ public partial class ExpeditionActor : Node3D
 
     public void ResetPose()
     {
-        _attackAt = _hurtAt = _healAt = _shieldAt = -100; _deathAt = -1;
+        _attackAt = _hurtAt = _healAt = _shieldAt = -100; _deathAt = -1; _hurtClip = "hurt";
         foreach (var mesh in _meshes) mesh.MaterialOverlay = null;
         _flashing = false; Visible = true;
     }
@@ -460,7 +474,7 @@ public partial class ExpeditionActor : Node3D
         {
             float yaw = -heading - Mathf.Pi / 2;
             if (snap) _rig.Reset(this, at, yaw);
-            _rig.PresentSpatial(this, at, yaw, visualUs, actor, alive, shieldAt, _hurtAt, _deathAt);
+            _rig.PresentSpatial(this, at, yaw, visualUs, actor, alive, shieldAt, _hurtAt, _deathAt, _hurtClip, snap);
             CurrentPose = _rig.Pose.Clip;
             return;
         }
