@@ -106,6 +106,8 @@ public partial class ExpeditionStage
                 var actor = new ExpeditionActor { Name = "SpatialEnemy_" + i };
                 _world.AddChild(actor);
                 actor.Build(_geometry, enemy.Kind, i + 3);
+                // Enemy flashes come from the impact feel (per instance, white peak).
+                actor.ExternalFlash = true;
                 _enemies.Add(actor);
             }
         }
@@ -147,9 +149,16 @@ public partial class ExpeditionStage
         // The expedition shows only three allies, so they keep the High LOD0 body even when
         // the compact 976×180 camera projects them small (below the trial's 80 px switch).
         _vitals.RefreshSpatial(batch);
-        // Recoil and shake come after framing and plates: the camera fit and HP/name plates stay
-        // steady while bodies kick. Poses and camera are reassigned absolutely on the next frame.
-        for (int i = 0; i < _posedCount; i++) _posed[i]!.Position += _feel.Recoil(_posedSlots[i], batch.VisualUs);
+        // Body reactions and shake come after framing and plates: the camera fit and HP/name plates
+        // stay steady while bodies tremble, kick, lean and squash. Poses reassign position and
+        // rotation absolutely on the next frame, and the basis is rebuilt here without the old scale.
+        for (int i = 0; i < _posedCount; i++)
+        {
+            var actor = _posed[i]!;
+            var (offset, lean, scale) = _feel.Body(_posedSlots[i], batch.VisualUs);
+            actor.Transform = new Transform3D(lean * Basis.FromEuler(actor.Rotation) * Basis.FromScale(scale),
+                actor.Position + offset);
+        }
         _camera.Position += _feel.Shake(batch.VisualUs, _camera.Basis, CompactStage);
         SpatialFeelMs = Stopwatch.GetElapsedTime(start).TotalMilliseconds;
     }
@@ -187,7 +196,7 @@ public partial class ExpeditionStage
         }
         if (data.EffectiveAmount > 0 || data.ContactPosition != null)
             _feel.Spawn(entry, ExpeditionImpactFeel.Classify(entry), contact, origin, Point(targetPosition),
-                entry.Target, target.Height);
+                entry.Target, target.Height, entry.Target < 3 ? .35f : target.Kind == "foreman" ? .15f : 1f);
     }
 
     private void FrameSpatial(long visualUs)

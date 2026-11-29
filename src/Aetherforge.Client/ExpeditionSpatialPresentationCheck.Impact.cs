@@ -58,30 +58,95 @@ public partial class ExpeditionSpatialPresentationCheck
         long at = hit.Feedback.Single(e => e.Id == heavy).Spatial!.AtUs;
         Check(ExpeditionImpactFeel.Classify(hit.Feedback.Single(e => e.Id == heavy)) == ImpactProfile.Heavy &&
             feel.ActiveStops >= 1 && feel.Sync[heavy].FirstVisible == hit.VisualUs, "Heavy impact: hit-stop registered and VFX on the impact frame");
+        long stop = feel.StopFor(heavy);
+        Check(stop >= ExpeditionImpactFeel.HeavyStopUs && stop <= ExpeditionImpactFeel.MaxStopUs,
+            $"Heavy hit-stop sized between its 70 ms floor and the 130 ms cap ({stop / 1000.0:0.#} ms)");
         long hold = at + 30_000;
         Check(feel.LocalUs(0, hold) == at && feel.LocalUs(3, hold) == at &&
             feel.LocalUs(1, hold) == hold && feel.LocalUs(2, hold) == hold,
-            "Hit-stop holds only the attacker and target (30 ms sample inside 55 ms)");
+            "Hit-stop holds only the attacker and target (30 ms sample inside the stop)");
         var inside = Step(.03, "impact-heavy-hold");
         Check(inside.View.Spatial!.SimulationUs - simBefore == 30_000 && inside.VisualUs == inside.View.Spatial.SimulationUs,
             "Hit-stop leaves the simulation clock and cadence untouched (sim +30 ms for a 30 ms step)");
         long previous = long.MinValue, maxLag = 0;
         bool monotonic = true;
-        for (long t = at - 10_000; t <= at + ExpeditionImpactFeel.HeavyStopUs + ExpeditionImpactFeel.CatchUpUs + 10_000; t += 1_000)
+        for (long t = at - 10_000; t <= at + stop + ExpeditionImpactFeel.CatchUpUs + 10_000; t += 1_000)
         {
             long local = feel.LocalUs(0, t);
             monotonic &= local >= previous;
             maxLag = Math.Max(maxLag, t - local);
             previous = local;
         }
-        Check(monotonic && maxLag == ExpeditionImpactFeel.HeavyStopUs &&
-            feel.LocalUs(0, at + ExpeditionImpactFeel.HeavyStopUs + ExpeditionImpactFeel.CatchUpUs) == at + ExpeditionImpactFeel.HeavyStopUs + ExpeditionImpactFeel.CatchUpUs,
-            "Hit-stop time is monotonic, lags at most 55 ms and fully catches up in 110 ms without a jump");
-        float kick = feel.Recoil(0, at + 25_000).Length();
-        Check(kick > .2f && feel.Recoil(0, at + 400_000).Length() == 0 && feel.Recoil(1, at + 25_000).Length() == 0,
-            "Heavy recoil kicks only the target and settles");
+        Check(monotonic && maxLag == stop &&
+            feel.LocalUs(0, at + stop + ExpeditionImpactFeel.CatchUpUs) == at + stop + ExpeditionImpactFeel.CatchUpUs,
+            "Hit-stop time is monotonic, lags at most its stop and fully catches up in 110 ms without a jump");
+        float kick = feel.Recoil(0, at + stop + 80_000).Length();
+        Check(kick > .1f && feel.Recoil(0, at + stop + 700_000).Length() == 0 && feel.Recoil(1, at + stop + 80_000).Length() == 0,
+            "Heavy knockback pushes only the target after its stop and settles");
         Check(feel.Shake(at + 20_000, Basis.Identity, compact: true) == Vector3.Zero ||
             ImpactFeelOptions.ScreenShake == true, "Compact bar keeps camera shake off by default");
+
+        // Phase 1 feel, on an isolated feel instance fed with real emitted events, so live
+        // combat blows in the same window cannot change the expected numbers.
+        Step(.6, null);
+        int shot = Emit("ActionResolved", 1, 3, ExpeditionActionProfile.Gunner, 100, 70);
+        var shotFrame = Step(0, "impact-shot");
+        var shotEntry = shotFrame.Feedback.Single(e => e.Id == shot);
+        var shotData = shotEntry.Spatial!;
+        var isoWorld = new Node3D();
+        var iso = new ExpeditionImpactFeel(isoWorld);
+        iso.RegisterStops(new[] { shotEntry });
+        iso.Spawn(shotEntry, ExpeditionImpactFeel.Classify(shotEntry), new Vector3(1, .6f, 0), new Vector3(-3, .8f, 0),
+            new Vector3(1, 0, 0), 3, .88f, 1f);
+        long sAt = shotData.AtUs, sStop = iso.StopFor(shot);
+        iso.Update(sAt, Basis.Identity);
+        long expected = (long)Math.Round((ExpeditionImpactFeel.BaseStopUs + ExpeditionImpactFeel.ScaleStopUs * .3) *
+            ExpeditionImpactFeel.RangedStopFactor);
+        Check(shotData.Action!.ReleasedAtUs != null && sStop == expected &&
+            iso.LocalUs(3, sAt + sStop / 2) == sAt && iso.LocalUs(1, sAt + sStop / 2) == sAt + sStop / 2,
+            $"Ranged blow stops only its target, sized by the blow ({sStop / 1000.0:0.#} ms for 30 of 100 HP)");
+        var j0 = iso.Recoil(3, sAt + 1_000);
+        var j1 = iso.Recoil(3, sAt + 1_000 + ExpeditionImpactFeel.JoltStepUs);
+        Check(j0.Length() > .02f && Math.Abs(j0.Y) < 1e-5f && j0.Dot(j1) < 0 &&
+            iso.Recoil(3, sAt + sStop - 1_000).Length() < j0.Length(),
+            "Target trembles horizontally during its stop, alternating each frame and decaying");
+        var held = iso.Body(3, sAt + sStop / 2);
+        var pushed = iso.Body(3, sAt + sStop + 60_000);
+        var later = iso.Body(3, sAt + sStop + 450_000);
+        float volume = held.Scale.X * held.Scale.Y * held.Scale.Z;
+        Check(held.Scale.Y < 1 && Math.Abs(volume - 1) < 1e-3f && held.Lean != Basis.Identity &&
+            pushed.Offset.X > .1f && later.Scale.IsEqualApprox(Vector3.One) && later.Lean == Basis.Identity &&
+            later.Offset.Length() < 1e-4f,
+            "Struck enemy squashes with constant volume, leans and is knocked away, then settles");
+        Check(iso.Body(1, sAt + sStop / 2).Lean == Basis.Identity && iso.Body(1, sAt + sStop / 2).Offset == Vector3.Zero,
+            "The shooter neither leans nor moves from its own shot");
+        var peak = iso.FlashTint(3, sAt + 10_000);
+        var fade = iso.FlashTint(3, sAt + 70_000);
+        Check(peak is { } p && (ImpactFeelOptions.ReduceFlashes || p.R == 1 && p.G == 1 && p.B == 1 && p.A == 1) &&
+            fade is { } f && f.A < (peak?.A ?? 0) && iso.FlashTint(3, sAt + 200_000) == null,
+            "Enemy flashes pure white for two frames, then fades out");
+        // A flurry: the third stop inside 300 ms shrinks; a later blow does not.
+        Step(.4, null);
+        int f1 = Emit("ActionResolved", 1, 3, ExpeditionActionProfile.Gunner, 100, 70);
+        int f2 = Emit("ActionResolved", 1, 3, ExpeditionActionProfile.Gunner, 100, 70);
+        int f3 = Emit("ActionResolved", 1, 3, ExpeditionActionProfile.Gunner, 100, 70);
+        var flurry = Step(0, "impact-flurry");
+        iso.RegisterStops(flurry.Feedback.Where(e => e.Id == f1 || e.Id == f2 || e.Id == f3).OrderBy(e => e.Id).ToArray());
+        Check(iso.StopFor(f1) == expected && iso.StopFor(f2) == expected &&
+            iso.StopFor(f3) == (long)Math.Round(expected * ExpeditionImpactFeel.DenseStopFactor),
+            "Third blow inside 300 ms gets a shorter stop, so a flurry never stutters");
+        isoWorld.Free();
+        // Live stage: the struck enemy flashes through its own overlay, not the shared material.
+        var enemies = (List<ExpeditionActor>)Field(typeof(ExpeditionStage), "_enemies").GetValue(Stage)!;
+        int live = Emit("ActionResolved", 1, 3, ExpeditionActionProfile.Gunner, 100, 70);
+        Step(0, null);
+        Step(.005, null);
+        var hitMaterial = ((ExpeditionGeometry)Field(typeof(ExpeditionStage), "_geometry").GetValue(Stage)!).Material("hit");
+        var overlays = enemies[0].GetNode<Node3D>("Visual").FindChildren("*", "MeshInstance3D", true, false)
+            .Cast<MeshInstance3D>().Select(m => m.MaterialOverlay).Where(m => m != null).Distinct().ToArray();
+        Check(enemies[0].ExternalFlash && overlays.Length == 1 && overlays[0] != hitMaterial && feel.StopFor(live) > 0,
+            "Enemy flash uses its own per-instance overlay, not the shared hit material");
+        Step(.6, null);
 
         // Distinct profiles per family.
         int common = Emit("ActionResolved", 1, 3, ExpeditionActionProfile.Gunner, 100, 90);
@@ -109,7 +174,8 @@ public partial class ExpeditionSpatialPresentationCheck
             feel.LocalUs(0, at + 1_300_000) == at + 1_300_000, "Every fixture element and hit-stop expires");
         Check(Enumerable.Range(0, 101).All(i => ExpeditionVitals.NumberPop(i / 100f) <= 1f),
             "Number pop never exceeds its reserved rect");
-        _impactChecks = new { heavyKick = kick, maxLagUs = maxLag, capacity = cap };
+        _impactChecks = new { heavyKick = kick, maxLagUs = maxLag, capacity = cap, heavyStopUs = stop, shotStopUs = sStop,
+            heldSquashY = held.Scale.Y };
         await Capture("impact-fixture");
     }
 

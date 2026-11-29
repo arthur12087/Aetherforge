@@ -28,6 +28,8 @@ public partial class ExpeditionActor : Node3D
     private readonly List<MeshInstance3D> _meshes = new();
     private readonly Dictionary<Node3D, Transform3D> _rest = new();
     private bool _enemy, _flashing;
+    /// <summary>Spatial enemies flash through ExpeditionImpactFeel instead of the shared hit material.</summary>
+    internal bool ExternalFlash { get; set; }
     private double _attackAt = -100, _hurtAt = -100, _healAt = -100, _shieldAt = -100, _deathAt = -1;
     private int _seed;
     private string _hurtClip = "hurt";
@@ -568,7 +570,7 @@ public partial class ExpeditionActor : Node3D
         _visual.Position += new Vector3((_enemy ? 1 : -1) * hurt * .12f, 0, 0);
         _torso.Rotation += new Vector3(0, 0, (_enemy ? -1 : 1) * hurt * .10f);
         bool flash = !settled && elapsed >= _hurtAt && elapsed - _hurtAt < .075 && alive;
-        if (flash != _flashing)
+        if (!ExternalFlash && flash != _flashing)
         {
             foreach (var mesh in _meshes) mesh.MaterialOverlay = flash ? _g.Material("hit") : null;
             _flashing = flash;
