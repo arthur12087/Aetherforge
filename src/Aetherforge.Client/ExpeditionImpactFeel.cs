@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using Aetherforge.Domain;
 using Godot;
 
@@ -16,7 +17,7 @@ internal static class ImpactFeelOptions
     internal static bool ReduceFlashes;
     /// <summary>Recoil shrinks, particles slow down, numbers neither pop nor rise and the camera never shakes.</summary>
     internal static bool ReduceMotion;
-    /// <summary>Null keeps the default: shake only outside the compact bar.</summary>
+    /// <summary>Null keeps the default (on, at most 4 px on the compact bar); "--screen-shake=off" disables it.</summary>
     internal static bool? ScreenShake;
 
     static ImpactFeelOptions()
@@ -29,7 +30,7 @@ internal static class ImpactFeelOptions
         }
     }
 
-    internal static bool Shake(bool compact) => !ReduceMotion && (ScreenShake ?? !compact);
+    internal static bool Shake(bool compact) => !ReduceMotion && (ScreenShake ?? true);
 }
 
 /// <summary>
@@ -59,12 +60,25 @@ internal sealed class ExpeditionImpactFeel
     // 0.3x, then catch up smoothly. Presentation only; it always rejoins the simulation clock.
     internal const long SlowFreezeUs = 33_333, SlowUs = 320_000, SlowCatchUpUs = 300_000;
     internal const float SlowRate = .3f;
+    // Phase 4, camera and budget. Trauma (Eiserloh): big events add trauma, shake = trauma^2 on
+    // smooth noise, no rotation, capped to a few pixels on the compact bar; trauma decays linearly.
+    internal const float TraumaDecay = 1.6f, CompactShakePx = 4, WindowShakePx = 7, ShakeHz = 18;
+    internal const float HeavyTrauma = .5f, ForemanDeathTrauma = .5f, ClearTrauma = .3f, HammerTrauma = .25f;
+    // Per frame: at most one shake and two hit-stops; the lowest-priority blows go without.
+    internal const int MaxStopsPerFrame = 2;
+    /// <summary>
+    /// The budget counts by event time in 60 Hz frames, not by batch, so a live run, a slower
+    /// sampling and a checkpoint restore (one batch of everything visible) keep the same stops.
+    /// </summary>
+    internal const long BudgetFrameUs = 16_667;
+    private static long Bucket(long atUs) => atUs >= 0 ? atUs / BudgetFrameUs : (atUs - BudgetFrameUs + 1) / BudgetFrameUs;
 
     private readonly struct Stop
     {
-        internal readonly long At, Duration;
-        internal readonly int A, B;
-        internal Stop(long at, long duration, int a, int b) { At = at; Duration = duration; A = a; B = b; }
+        internal readonly long At, Duration, Base;
+        internal readonly int A, B, Id, Priority;
+        internal Stop(long at, long duration, int a, int b, int id = 0, int priority = 0, long @base = 0)
+        { At = at; Duration = duration; A = a; B = b; Id = id; Priority = priority; Base = @base; }
     }
 
     /// <summary>
@@ -126,13 +140,16 @@ internal sealed class ExpeditionImpactFeel
     private readonly List<Stop> _stops = new();
     private readonly List<Kick> _kicks = new();
     private readonly List<Flash> _flashes = new();
-    private readonly List<(long At, float Amplitude)> _shakes = new();
+    private readonly List<(long At, float Add)> _trauma = new();
+    private readonly HashSet<int> _shaken = new();
+    internal int BudgetedStops { get; private set; }
+    internal int TraumaEvents => _trauma.Count;
     private readonly Dictionary<int, (long At, long FirstVisible)> _sync = new();
     private readonly Dictionary<ulong, (MeshInstance3D[] Meshes, StandardMaterial3D Overlay, bool On)> _overlays = new();
     private readonly HashSet<int> _registered = new();
     private readonly HashSet<int> _spawned = new();
     private readonly Dictionary<int, long> _stopFor = new();
-    private readonly List<long> _recentStops = new();
+    private readonly List<(int Id, long At)> _recentStops = new();
     private Vector3 _screenRight = Vector3.Right;
 
     internal ExpeditionImpactFeel(Node3D world)
@@ -156,7 +173,7 @@ internal sealed class ExpeditionImpactFeel
     internal void Reset()
     {
         _sparks.Clear(false); _puffs.Clear(false); _rings.Clear(false);
-        _stops.Clear(); _kicks.Clear(); _flashes.Clear(); _shakes.Clear(); _deaths.Clear(); _slowMotion.Clear();
+        _stops.Clear(); _kicks.Clear(); _flashes.Clear(); _trauma.Clear(); _shaken.Clear(); _deaths.Clear(); _slowMotion.Clear();
         _registered.Clear(); _spawned.Clear(); _stopFor.Clear(); _recentStops.Clear();
         foreach (var pair in _overlays) SetOverlay(pair.Value, null);
         _overlays.Clear();
@@ -170,7 +187,6 @@ internal sealed class ExpeditionImpactFeel
         _kicks.RemoveAll(k => k.Slot >= 3);
         _flashes.RemoveAll(f => f.Slot >= 3);
         _deaths.RemoveAll(d => d.Slot >= 3);
-        _shakes.Clear();
     }
 
     internal static ImpactProfile Classify(ExpeditionEvent entry)
@@ -206,19 +222,93 @@ internal sealed class ExpeditionImpactFeel
     /// </summary>
     internal void RegisterStops(IReadOnlyList<ExpeditionEvent> feedback)
     {
+        List<(ExpeditionEvent Entry, ExpeditionSpatialEvent Data, ExpeditionSpatialAction Action, long Base)>? blows = null;
         foreach (var entry in feedback)
         {
             if (entry.Kind != "ActionResolved" || entry.Spatial is not { EffectiveAmount: > 0, Action: { } action } data ||
                 action.Profile == ExpeditionActionProfile.Infusion || !_registered.Add(entry.Id)) continue;
-            long duration = StopUs(data);
-            _recentStops.RemoveAll(at => at <= data.AtUs - DenseWindowUs);
-            if (_recentStops.Count >= 2 && action.Profile != ExpeditionActionProfile.ForemanHeavy)
-                duration = (long)Math.Round(duration * DenseStopFactor);
-            _recentStops.Add(data.AtUs);
-            int attacker = action.ReleasedAtUs.HasValue ? -1 : action.Source;
-            _stops.Add(new Stop(data.AtUs, duration, attacker, entry.Target));
-            _stopFor[entry.Id] = duration;
+            (blows ??= new()).Add((entry, data, action, StopUs(data)));
         }
+        if (blows == null) return;
+        // Frame budget: two hit-stops at most per 60 Hz frame of event time. The Foreman's slam
+        // outranks kills, kills outrank hits, then the longer stop wins. Stops already registered in
+        // the same frame compete too, so the outcome does not depend on how events were batched.
+        foreach (var frame in blows.GroupBy(b => Bucket(b.Data.AtUs)))
+        {
+            var existing = _stops.Where(s => Bucket(s.At) == frame.Key).ToArray();
+            var kept = existing.Select(s => (s.Id, s.Priority, s.Base))
+                .Concat(frame.Select(b => (b.Entry.Id, StopPriority(b.Data), b.Base)))
+                .OrderByDescending(c => c.Item2).ThenByDescending(c => c.Item3).ThenBy(c => c.Item1)
+                .Take(MaxStopsPerFrame).Select(c => c.Item1).ToHashSet();
+            foreach (var stop in existing)
+            {
+                if (kept.Contains(stop.Id)) continue;
+                _stops.RemoveAll(s => s.Id == stop.Id);
+                _recentStops.RemoveAll(r => r.Id == stop.Id);
+                _stopFor[stop.Id] = 0; BudgetedStops++;
+            }
+            foreach (var (entry, data, action, stop) in frame)
+            {
+                if (!kept.Contains(entry.Id)) { _stopFor[entry.Id] = 0; BudgetedStops++; continue; }
+                long duration = stop;
+                _recentStops.RemoveAll(r => r.At <= data.AtUs - DenseWindowUs);
+                if (_recentStops.Count(r => r.At <= data.AtUs) >= 2 && action.Profile != ExpeditionActionProfile.ForemanHeavy)
+                    duration = (long)Math.Round(duration * DenseStopFactor);
+                _recentStops.Add((entry.Id, data.AtUs));
+                int attacker = action.ReleasedAtUs.HasValue ? -1 : action.Source;
+                _stops.Add(new Stop(data.AtUs, duration, attacker, entry.Target, entry.Id, StopPriority(data), stop));
+                _stopFor[entry.Id] = duration;
+            }
+        }
+    }
+
+    private static int StopPriority(ExpeditionSpatialEvent data) =>
+        data.Action?.Profile == ExpeditionActionProfile.ForemanHeavy ? 3 : data.IsLethal ? 2 : 1;
+
+    /// <summary>
+    /// Trauma of one frame: only the largest of its big events counts (one shake per frame).
+    /// Foreman slam and Foreman death +0.5, the stage-clearing kill +0.3, a heavy or lethal hammer +0.25.
+    /// </summary>
+    internal void RegisterTrauma(IReadOnlyList<ExpeditionEvent> feedback, Func<int, string> kindOf, bool cleared)
+    {
+        float add = 0; long at = 0;
+        foreach (var entry in feedback)
+        {
+            if (entry.Kind != "ActionResolved" || entry.Spatial is not { EffectiveAmount: > 0, Action: { } action } data ||
+                action.Profile == ExpeditionActionProfile.Infusion || !_shaken.Add(entry.Id)) continue;
+            float value = 0;
+            if (action.Profile == ExpeditionActionProfile.ForemanHeavy) value = HeavyTrauma;
+            if (data.IsLethal && entry.Target >= 3)
+                value = Math.Max(value, kindOf(entry.Target) == "foreman" ? ForemanDeathTrauma : cleared ? ClearTrauma : 0);
+            if (action.Profile == ExpeditionActionProfile.Guard && entry.Target >= 3 &&
+                (data.IsLethal || data.EffectiveAmount >= .25f * Math.Max(1, data.HealthBefore)))
+                value = Math.Max(value, HammerTrauma);
+            if (value > add) { add = value; at = data.AtUs; }
+        }
+        if (add <= 0) return;
+        // One shake per 60 Hz frame of event time, whatever the batching: the larger add stays.
+        int same = _trauma.FindIndex(t => Bucket(t.At) == Bucket(at));
+        if (same >= 0)
+        {
+            if (_trauma[same].Add >= add) return;
+            _trauma.RemoveAt(same);
+        }
+        int index = _trauma.FindIndex(t => t.At > at);
+        if (index < 0) _trauma.Add((at, add)); else _trauma.Insert(index, (at, add));
+    }
+
+    /// <summary>Trauma at a time: adds clamp at 1 and everything decays linearly.</summary>
+    internal float Trauma(long nowUs)
+    {
+        float value = 0; long last = long.MinValue;
+        foreach (var (at, add) in _trauma)
+        {
+            if (at > nowUs) break;
+            if (last != long.MinValue) value = Math.Max(0, value - TraumaDecay * (at - last) / 1e6f);
+            value = Math.Min(1, value + add);
+            last = at;
+        }
+        return last == long.MinValue ? 0 : Math.Max(0, value - TraumaDecay * (nowUs - last) / 1e6f);
     }
 
     /// <summary>
@@ -278,7 +368,6 @@ internal sealed class ExpeditionImpactFeel
                 Dust(entry.Id, at, targetFeet, 7, 1.9f * motion, .55f, party, seed);
                 _kicks.Add(new Kick(at, hold, 420_000, target, away, .60f * give, jolt * 1.3f, .50f * lean * motion, .20f * squash));
                 _flashes.Add(new Flash(at, 120_000, target, new Color(1, .82f, .62f), white: true));
-                _shakes.Add((at, .085f));
                 break;
             case ImpactProfile.Block:
                 // Deflection: short ochre sparks fan sideways and back toward the attacker.
@@ -362,7 +451,7 @@ internal sealed class ExpeditionImpactFeel
         _stops.RemoveAll(s => nowUs - s.At >= s.Duration + CatchUpUs);
         _kicks.RemoveAll(k => !k.Stay && nowUs - k.At >= k.Hold + k.Life);
         _flashes.RemoveAll(f => nowUs - f.At >= f.Life);
-        _shakes.RemoveAll(s => nowUs - s.At >= 260_000);
+        _trauma.RemoveAll(t => nowUs - t.At >= 2_000_000);
         _sparks.Update(nowUs, camera, _sync, shown);
         _puffs.Update(nowUs, camera, _sync, shown);
         _rings.Update(nowUs, camera, _sync, shown);
@@ -631,18 +720,33 @@ internal sealed class ExpeditionImpactFeel
     private static float Smooth(float v) { v = Math.Clamp(v, 0, 1); return v * v * (3 - 2 * v); }
     private static float EaseOut(float p) => 1 - (1 - p) * (1 - p) * (1 - p);
 
-    internal Vector3 Shake(long nowUs, Basis camera, bool compact)
+    /// <summary>Shake radius in screen pixels: trauma squared, capped (4 px on the compact bar).</summary>
+    internal float ShakePixels(long nowUs, bool compact)
     {
-        if (!ImpactFeelOptions.Shake(compact)) return Vector3.Zero;
-        var offset = Vector3.Zero;
-        foreach (var (at, amplitude) in _shakes)
-        {
-            float t = (nowUs - at) / 1e6f;
-            if (t < 0) continue;
-            float decay = Mathf.Exp(-t * 16f) * amplitude;
-            offset += camera.X * Mathf.Sin(t * 83f) * decay + camera.Y * Mathf.Sin(t * 61f + 1.3f) * decay * .7f;
-        }
-        return offset;
+        if (!ImpactFeelOptions.Shake(compact)) return 0;
+        float trauma = Trauma(nowUs);
+        return Math.Min(compact ? CompactShakePx : WindowShakePx, (compact ? 12f : 20f) * trauma * trauma);
+    }
+
+    /// <summary>
+    /// Camera offset (translation only, never rotation) on smooth value noise. The stage applies it
+    /// after the HUD is placed, so plates and numbers stay out of the tremor.
+    /// </summary>
+    internal Vector3 Shake(long nowUs, Basis camera, bool compact, float worldPerPixel = 1)
+    {
+        float px = ShakePixels(nowUs, compact);
+        if (px <= 0) return Vector3.Zero;
+        float t = nowUs / 1e6f * ShakeHz;
+        var n = new Vector2(Noise(t, 0x68bc21ebu), Noise(t, 0x02e5be93u));
+        if (n.LengthSquared() > 1) n = n.Normalized();
+        return (camera.X * n.X + camera.Y * n.Y) * px * worldPerPixel;
+    }
+
+    private static float Noise(float t, uint seed)
+    {
+        int i = (int)Math.Floor(t);
+        float f = t - i, a = Hash(seed, i) * 2 - 1, b = Hash(seed, i + 1) * 2 - 1;
+        return a + (b - a) * f * f * (3 - 2 * f);
     }
 
     /// <summary>

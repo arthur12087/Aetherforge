@@ -14,6 +14,10 @@ public partial class ExpeditionVitals : Control
     private const int LegacyNumberCandidates = 20;
     private const int SpatialStationaryCandidate = LegacyNumberCandidates + 4;
     private const double NumberLife = .65;
+    /// <summary>Blows on the same target this close together add up into one growing number.</summary>
+    internal const double MergeWindow = .20;
+    /// <summary>Heavy and lethal/boss numbers are drawn larger; they step down if the bar has no room.</summary>
+    internal static readonly float[] TierScale = { 1.5f, 1.25f, 1f };
     private ExpeditionSimulation _simulation = null!;
     private Camera3D _camera = null!;
     private SubViewport _viewport = null!;
@@ -27,11 +31,12 @@ public partial class ExpeditionVitals : Control
         Refresh();
     }
 
-    internal IEnumerable<(int Id, int Actor, ulong Identity, string Text, bool Visible, Rect2 Rect, string Placement, double At)> SpatialNumbers()
+    internal IEnumerable<(int Id, int Actor, ulong Identity, string Text, bool Visible, Rect2 Rect, string Placement, double At,
+        IReadOnlyList<int> Ids, int Tier, int Size)> SpatialNumbers()
     {
         foreach (var number in _numbers)
             if (number.Active) yield return (number.EventId, number.Actor, number.Identity,
-                number.Text, number.Visible, number.Rect, number.Placement, number.At);
+                number.Text, number.Visible, number.Rect, number.Placement, number.At, number.Ids, number.Tier, number.Size);
     }
     private IReadOnlyList<ExpeditionActor> _party = null!, _enemies = null!;
     private Font _body = null!, _strong = null!;
@@ -72,10 +77,15 @@ public partial class ExpeditionVitals : Control
 
     private sealed class CombatNumber
     {
-        internal bool Active, Heal, Visible;
+        internal bool Active, Heal, Visible, Lethal, Heavy;
         internal int Actor, EventId, Candidate = -1, CoveragePass;
         internal ulong Identity;
-        internal double At;
+        /// <summary>At: first blow (travel); HitAt: latest merged blow (life, fade and pop).</summary>
+        internal double At, HitAt;
+        internal float Amount;
+        /// <summary>0 normal, 1 heavy, 2 lethal or boss.</summary>
+        internal int Tier, Step, Size;
+        internal readonly List<int> Ids = new();
         internal string Text = "";
         internal Vector2 Measure;
         internal Rect2 Rect, Travel, Reservation;
@@ -280,7 +290,7 @@ public partial class ExpeditionVitals : Control
         foreach (var number in _numbers)
         {
             number.Visible = false;
-            if (number.Active && (PresentationElapsed - number.At >= NumberLife ||
+            if (number.Active && (PresentationElapsed - number.HitAt >= NumberLife ||
                 number.Identity != _actors[number.Actor].Identity)) number.Active = false;
         }
         foreach (var e in batch.Feedback)
@@ -290,14 +300,32 @@ public partial class ExpeditionVitals : Control
                 _actors[e.Target].Identity == 0 || e.Target >= 3 && batch.View.Phase == ExpeditionPhase.March) continue;
             float amount = e.Spatial?.EffectiveAmount ?? e.Amount;
             if (amount > 0 && float.IsFinite(amount))
-                AddImpactNumber(e.Target, e.Id, CombatPresentationCoordinator.EventUs(e) / 1e6, amount, heal);
+                AddImpactNumber(e.Target, e.Id, CombatPresentationCoordinator.EventUs(e) / 1e6, amount, heal,
+                    e.Spatial?.IsLethal == true, e.Spatial?.Action?.Profile == ExpeditionActionProfile.ForemanHeavy);
         }
     }
 
     private void AddNumber(ExpeditionEvent e) => AddImpactNumber(e.Target, e.Id, e.At, e.Amount, e.Kind == "heal");
 
-    private void AddImpactNumber(int target, int eventId, double at, float amount, bool heal)
+    private void AddImpactNumber(int target, int eventId, double at, float amount, bool heal,
+        bool lethal = false, bool heavy = false)
     {
+        // Re-sampling the same batch never counts a blow twice.
+        foreach (var number in _numbers) if (number.Active && number.Ids.Contains(eventId)) return;
+        if (_spatial != null && !heal)
+        {
+            // Phase 4: blows on the same target inside 200 ms add up into one number that grows.
+            foreach (var number in _numbers)
+            {
+                if (!number.Active || number.Heal || number.Actor != target || number.Identity != _actors[target].Identity ||
+                    at < number.HitAt || at - number.HitAt > MergeWindow) continue;
+                number.Amount += amount; number.HitAt = at; number.EventId = eventId; number.Ids.Add(eventId);
+                number.Lethal |= lethal; number.Heavy |= heavy;
+                number.Text = "−" + Math.Ceiling(number.Amount).ToString("0", CultureInfo.InvariantCulture);
+                Classify(number);
+                return;
+            }
+        }
         int count = 0;
         CombatNumber? free = null, oldest = null, sameActor = null, sameKind = null;
         foreach (var number in _numbers)
@@ -312,11 +340,33 @@ public partial class ExpeditionVitals : Control
         // Keep damage and healing separate; saturation replaces a same-kind item first.
         var slot = count >= 2 ? sameKind ?? sameActor! : free ?? oldest!;
         slot.Active = true; slot.Actor = target; slot.Identity = _actors[target].Identity;
-        slot.Heal = heal; slot.At = at; slot.EventId = eventId;
+        slot.Heal = heal; slot.At = slot.HitAt = at; slot.EventId = eventId;
+        slot.Ids.Clear(); slot.Ids.Add(eventId);
+        slot.Amount = amount; slot.Lethal = lethal; slot.Heavy = heavy; slot.Step = 0;
         slot.Candidate = -1; slot.CoveragePass = 0; slot.Placement = "pending";
         slot.Rect = slot.Travel = slot.Reservation = default; slot.Rise = 0;
         slot.Text = (heal ? "+" : "−") + Math.Ceiling(amount).ToString("0", CultureInfo.InvariantCulture);
-        slot.Measure = Measure(slot.Text, _strong, _numberSize);
+        Classify(slot);
+    }
+
+    /// <summary>
+    /// Three tiers with emphasis proportional to the real impact: normal; heavy (a quarter of the
+    /// target's health, or the Foreman's slam); lethal or boss. Only the spatial expedition uses tiers.
+    /// </summary>
+    private void Classify(CombatNumber number)
+    {
+        var plate = _actors[number.Actor];
+        number.Tier = _spatial == null || number.Heal ? 0
+            : number.Lethal || plate.Boss ? 2
+            : number.Heavy || number.Amount >= .25f * Math.Max(1, plate.MaxHealth) ? 1 : 0;
+        Resize(number);
+    }
+
+    private void Resize(CombatNumber number)
+    {
+        float scale = number.Tier == 0 ? 1 : TierScale[Math.Min(number.Step, TierScale.Length - 1)];
+        number.Size = Math.Max(1, (int)Math.Round(_numberSize * scale));
+        number.Measure = Measure(number.Text, _strong, number.Size);
     }
 
     private bool Fits(Rect2 rect, bool avoidMarchSilhouettes = false)
@@ -498,6 +548,14 @@ public partial class ExpeditionVitals : Control
         int candidateCount = _spatial == null ? LegacyNumberCandidates : SpatialStationaryCandidate + 1;
         for (int candidate = 0; candidate < candidateCount; candidate++)
             if (Accept(candidate, false)) return true;
+        // Legibility first: a large number that finds no room steps down (and stays down) before giving up.
+        while (number.Tier > 0 && number.Step < TierScale.Length - 1)
+        {
+            number.Step++;
+            Resize(number);
+            for (int candidate = 0; candidate < candidateCount; candidate++)
+                if (Accept(candidate, false)) return true;
+        }
         number.Candidate = -1;
         number.Placement = ambiguous ? "ambiguous-target" : "no-safe-space";
         return false;
@@ -524,7 +582,7 @@ public partial class ExpeditionVitals : Control
         out Rect2 travel, out Rect2 reservation, out float rise, out bool ambiguous)
     {
         var actor = _actors[number.Actor];
-        var size = new Vector2(number.Measure.X + U(23), Line(_strong, _numberSize) + U(4));
+        var size = new Vector2(number.Measure.X + U(23), Line(_strong, number.Size) + U(4));
         bool risingAbove = candidate is >= LegacyNumberCandidates and < SpatialStationaryCandidate;
         rise = candidate < 14 || risingAbove ? U(14) : 0;
         if (candidate == SpatialStationaryCandidate)
@@ -773,13 +831,15 @@ public partial class ExpeditionVitals : Control
     private void DrawNumber(CombatNumber number)
     {
         var rect = number.Rect;
-        float progress = (float)((PresentationElapsed - number.At) / NumberLife);
+        float progress = (float)((PresentationElapsed - number.HitAt) / NumberLife);
         float alpha = 1 - Math.Clamp((progress - .75f) / .25f, 0, 1);
-        var color = number.Heal ? BrassUi.Ether.Lightened(.25f) : BrassUi.Linen;
-        // Pop: start at 70 %, overshoot to the reserved size, settle at 92 %. Drawing never
-        // leaves number.Rect, so the placement guarantees for targets and HP still hold.
+        // Tier colour: lethal/boss numbers burn brass-gold, the rest stay linen (heals jade).
+        var color = number.Heal ? BrassUi.Ether.Lightened(.25f) : number.Tier == 2 ? BrassUi.Brass.Lightened(.35f) : BrassUi.Linen;
+        // Pop: start small, overshoot to the reserved size, settle at 92 %. Drawing never
+        // leaves number.Rect, so the placement guarantees for targets and HP still hold. Larger tiers
+        // punch from further; a merged blow bumps the grown number again.
         bool still = ImpactFeelOptions.ReduceMotion || BrassMotion.Reduced;
-        float scale = still ? 1 : NumberPop(progress);
+        float scale = still ? 1 : NumberPop(progress, number.Ids.Count > 1 ? .84f : number.Tier == 0 ? .70f : .55f);
         if (!ImpactFeelOptions.ReduceFlashes && progress < .12f)
             color = color.Lerp(Colors.White, 1 - Math.Clamp(progress / .12f, 0, 1));
         color.A = alpha;
@@ -796,18 +856,20 @@ public partial class ExpeditionVitals : Control
         else
         {
             DrawLine(marker + new Vector2(-U(3), U(3)), marker + new Vector2(U(3), -U(3)), color, U(2));
+            // A cross marks the killing blow, so its tier also reads without colour.
+            if (number.Lethal) DrawLine(marker + new Vector2(-U(3), -U(3)), marker + new Vector2(U(3), U(3)), color, U(2));
         }
-        DrawString(_strong, rect.Position + new Vector2(U(17), U(2) + _strong.GetAscent(_numberSize)), number.Text,
-            HorizontalAlignment.Left, -1, _numberSize, color);
+        DrawString(_strong, rect.Position + new Vector2(U(17), U(2) + _strong.GetAscent(number.Size)), number.Text,
+            HorizontalAlignment.Left, -1, number.Size, color);
         DrawSetTransform(Vector2.Zero, 0, Vector2.One);
     }
 
     /// <summary>Scale of a combat number over its life; never above 1 so it stays inside its rect.</summary>
-    internal static float NumberPop(float progress)
+    internal static float NumberPop(float progress, float start = .70f)
     {
         const float rest = .92f;
-        if (progress <= 0) return .70f;
-        if (progress < .09f) return Mathf.Lerp(.70f, 1f, 1 - (1 - progress / .09f) * (1 - progress / .09f));
+        if (progress <= 0) return start;
+        if (progress < .09f) return Mathf.Lerp(start, 1f, 1 - (1 - progress / .09f) * (1 - progress / .09f));
         if (progress < .22f) return Mathf.Lerp(1f, rest, Mathf.SmoothStep(0, 1, (progress - .09f) / .13f));
         return rest;
     }

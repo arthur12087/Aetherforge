@@ -19,6 +19,9 @@ public partial class ExpeditionAudio : Node
     /// <summary>Big events (Foreman slam and death, stage-clearing kill) duck the other SFX voices.</summary>
     internal const float SfxDuckDb = -4.5f;
     internal const double SfxDuckHold = .22, SfxDuckRelease = .15;
+    /// <summary>Per frame at most three impact sounds; the lowest-priority blows stay silent.</summary>
+    internal const int ImpactBudget = 3;
+    internal int BudgetedImpacts { get; private set; }
     private const int SfxVoices = 16, UiVoices = 4;
     private const long FreshUs = 250_000, StepCadenceUs = 460_000;
     private const double DuckHold = .28, DuckAttackDbPerSecond = 230, DuckReleaseDbPerSecond = 12;
@@ -172,8 +175,10 @@ public partial class ExpeditionAudio : Node
         _lastPresentedUs = now;
         bool routeComplete = batch.Confirmed.Any(e => e.Kind == "TerminalResultPublished" &&
             e.Spatial?.Reason == nameof(ExpeditionPhase.Complete));
+        var silent = OverBudget(batch.Feedback.Where(e => shouldPlay(e.Id)));
+        BudgetedImpacts += silent.Count;
         foreach (var e in batch.Feedback)
-            if (shouldPlay(e.Id)) Handle(e, view, now, routeComplete);
+            if (shouldPlay(e.Id)) Handle(e, view, now, routeComplete, silent.Contains(e.Id));
         // Stage outcomes are confirmed, not transient feedback; the same freshness and replay rules apply.
         foreach (var e in batch.Confirmed)
         {
@@ -185,10 +190,23 @@ public partial class ExpeditionAudio : Node
         Footsteps(view, now);
     }
 
-    private void Handle(ExpeditionEvent e, ExpeditionReadModel view, long presentedUs, bool routeComplete)
+    /// <summary>
+    /// Impacts of one frame beyond <see cref="ImpactBudget"/>, lowest priority first: kills and the
+    /// Foreman's slam outrank the hammer, the hammer outranks other blows, then the larger blow wins.
+    /// </summary>
+    internal static HashSet<int> OverBudget(IEnumerable<ExpeditionEvent> feedback, int budget = ImpactBudget)
+    {
+        static int Rank(ExpeditionSpatialEvent data) => data.IsLethal || data.Action?.Profile == ExpeditionActionProfile.ForemanHeavy ? 3
+            : data.Action?.Profile == ExpeditionActionProfile.Guard ? 2 : 1;
+        return feedback.Where(e => e.Kind == "ActionResolved" && e.Spatial is { EffectiveAmount: > 0 } d && d.HealthAfter < d.HealthBefore)
+            .OrderByDescending(e => Rank(e.Spatial!)).ThenByDescending(e => e.Spatial!.EffectiveAmount).ThenBy(e => e.Id)
+            .Skip(budget).Select(e => e.Id).ToHashSet();
+    }
+
+    private void Handle(ExpeditionEvent e, ExpeditionReadModel view, long presentedUs, bool routeComplete, bool silent = false)
     {
         var cue = CombatCueCatalog.Resolve(e, view, routeComplete);
-        bool live = !Muted && Enabled;
+        bool live = !Muted && Enabled && !silent;
         if (cue != null && cue.Layers.Count > 0 && live) Trigger(cue, (uint)e.Id ^ _attemptSalt);
         if (CombatCueCatalog.LegacyCategory(e) is { } category) SpatialCueObserved?.Invoke(e.Id, category, live);
         if (cue != null)

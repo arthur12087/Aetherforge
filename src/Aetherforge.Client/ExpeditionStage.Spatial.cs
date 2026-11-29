@@ -40,6 +40,9 @@ public partial class ExpeditionStage
     internal const long SettleTailUs = 2_200_000;
     /// <summary>Stage presentation clock of the last frame (after the terminal settle and slow motion).</summary>
     internal long StageUs { get; private set; }
+    /// <summary>Camera shake of the last frame, in stage pixels (applied after the HUD was placed).</summary>
+    internal float LastShakePixels { get; private set; }
+    internal Vector3 LastShake { get; private set; }
     internal double SpatialCameraMs { get; private set; }
     internal double SpatialFeelMs { get; private set; }
     internal ExpeditionImpactFeel Feel => _feel;
@@ -125,9 +128,11 @@ public partial class ExpeditionStage
                 impact.Action?.Profile != ExpeditionActionProfile.Infusion)
                 Actor(entry.Target)?.OnSpatialImpact(impact);
         }
-        RegisterSlowMotion(batch);
+        bool cleared = RegisterSlowMotion(batch);
         // Hit-stops must exist before the poses of their impact frame are sampled.
         _feel.RegisterStops(batch.Feedback);
+        _feel.RegisterTrauma(batch.Feedback, slot => slot >= 3 && slot - 3 < view.SpatialEnemies.Count
+            ? view.SpatialEnemies[slot - 3].Kind : "", cleared);
         long now = StageUs = _feel.Warp(StageClock(batch));
         _posedCount = 0;
         foreach (var pose in spatial.Actors)
@@ -179,7 +184,9 @@ public partial class ExpeditionStage
             actor.Transform = new Transform3D(lean * Basis.FromEuler(actor.Rotation) * Basis.FromScale(scale),
                 actor.Position + offset);
         }
-        _camera.Position += _feel.Shake(now, _camera.Basis, CompactStage);
+        LastShakePixels = _feel.ShakePixels(now, CompactStage);
+        LastShake = _feel.Shake(now, _camera.Basis, CompactStage, _camera.Size / Math.Max(2, _viewport.Size.Y));
+        _camera.Position += LastShake;
         SpatialFeelMs = Stopwatch.GetElapsedTime(start).TotalMilliseconds;
     }
 
@@ -195,8 +202,8 @@ public partial class ExpeditionStage
         return Math.Max(batch.VisualUs, spatial.SimulationUs + Math.Min(spatial.ContinuationUs, SettleTailUs));
     }
 
-    /// <summary>Slow motion only on the stage's last kill and on the Foreman's death.</summary>
-    private void RegisterSlowMotion(PresentationBatch batch)
+    /// <summary>Slow motion only on the stage's last kill and on the Foreman's death. Returns whether the stage was cleared.</summary>
+    private bool RegisterSlowMotion(PresentationBatch batch)
     {
         var enemies = batch.View.SpatialEnemies;
         bool cleared = enemies.Count > 0;
@@ -210,6 +217,7 @@ public partial class ExpeditionStage
             last = Math.Max(last, kill.AtUs);
         }
         if (cleared && last != long.MinValue) _feel.RegisterSlowMotion(last);
+        return cleared && last != long.MinValue;
     }
 
     private void PresentSpatialEvent(ExpeditionEvent entry)

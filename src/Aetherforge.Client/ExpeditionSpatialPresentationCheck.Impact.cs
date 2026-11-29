@@ -86,8 +86,12 @@ public partial class ExpeditionSpatialPresentationCheck
         float kick = feel.Recoil(0, at + stop + 80_000).Length();
         Check(kick > .1f && feel.Recoil(0, at + stop + 700_000).Length() == 0 && feel.Recoil(1, at + stop + 80_000).Length() == 0,
             "Heavy knockback pushes only the target after its stop and settles");
-        Check(feel.Shake(at + 20_000, Basis.Identity, compact: true) == Vector3.Zero ||
-            ImpactFeelOptions.ScreenShake == true, "Compact bar keeps camera shake off by default");
+        // Phase 4: the bar shakes now, but only on big events, by trauma, within 4 px, translation only.
+        float heavyShake = Stage.LastShakePixels;
+        Check(ImpactFeelOptions.ScreenShake == false || ImpactFeelOptions.ReduceMotion ||
+            heavyShake > 0 && heavyShake <= (Stage.CompactStage ? ExpeditionImpactFeel.CompactShakePx : ExpeditionImpactFeel.WindowShakePx),
+            $"Foreman slam shakes the camera by trauma ({heavyShake:0.0} px, cap {(Stage.CompactStage ? ExpeditionImpactFeel.CompactShakePx : ExpeditionImpactFeel.WindowShakePx):0} px)");
+        CheckHudOutsideShake();
 
         // Phase 1 feel, on an isolated feel instance fed with real emitted events, so live
         // combat blows in the same window cannot change the expected numbers.
@@ -130,11 +134,16 @@ public partial class ExpeditionSpatialPresentationCheck
             "Enemy flashes pure white for two frames, then fades out");
         // A flurry: the third stop inside 300 ms shrinks; a later blow does not.
         Step(.4, null);
-        int f1 = Emit("ActionResolved", 1, 3, ExpeditionActionProfile.Gunner, 100, 70);
-        int f2 = Emit("ActionResolved", 1, 3, ExpeditionActionProfile.Gunner, 100, 70);
-        int f3 = Emit("ActionResolved", 1, 3, ExpeditionActionProfile.Gunner, 100, 70);
-        var flurry = Step(0, "impact-flurry");
-        iso.RegisterStops(flurry.Feedback.Where(e => e.Id == f1 || e.Id == f2 || e.Id == f3).OrderBy(e => e.Id).ToArray());
+        // One blow every 20 ms (a frame apart): the per-frame budget of two stops is checked separately.
+        var flurryEntries = new List<ExpeditionEvent>();
+        int Blow(string label)
+        {
+            int id = Emit("ActionResolved", 1, 3, ExpeditionActionProfile.Gunner, 100, 70);
+            flurryEntries.AddRange(Step(.02, label).Feedback.Where(e => e.Id == id));
+            return id;
+        }
+        int f1 = Blow("impact-flurry-1"), f2 = Blow("impact-flurry-2"), f3 = Blow("impact-flurry");
+        foreach (var entry in flurryEntries) iso.RegisterStops(new[] { entry });
         Check(iso.StopFor(f1) == expected && iso.StopFor(f2) == expected &&
             iso.StopFor(f3) == (long)Math.Round(expected * ExpeditionImpactFeel.DenseStopFactor),
             "Third blow inside 300 ms gets a shorter stop, so a flurry never stutters");
@@ -178,7 +187,7 @@ public partial class ExpeditionSpatialPresentationCheck
         Check(Enumerable.Range(0, 101).All(i => ExpeditionVitals.NumberPop(i / 100f) <= 1f),
             "Number pop never exceeds its reserved rect");
         _impactChecks = new { heavyKick = kick, maxLagUs = maxLag, capacity = cap, heavyStopUs = stop, shotStopUs = sStop,
-            heldSquashY = held.Scale.Y };
+            heldSquashY = held.Scale.Y, heavyShakePx = heavyShake };
         await Capture("impact-fixture");
     }
 

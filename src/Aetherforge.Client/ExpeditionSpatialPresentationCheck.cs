@@ -57,6 +57,7 @@ public partial class ExpeditionSpatialPresentationCheck : Node
             }
             await CheckImpactFeel();
             CheckDeathFeel();
+            await CheckBudgetAndNumbers();
             Require(_differences.Count == 0, string.Join(" | ", _differences.Take(4)));
             _verified.Add("29-D and 30-B visible throughout all 20 active samples");
             await CheckPoseContinuity();
@@ -79,7 +80,7 @@ public partial class ExpeditionSpatialPresentationCheck : Node
             restoreMs = _restoreMs, poseContinuity = _continuity,
             all = Metrics(_frames), navigation = Metrics(_frames.Where(f => f.Phase == "March")),
             combat = Metrics(_frames.Where(f => f.Phase == "Combat")),
-            impact = ImpactReport(), death = _deathChecks, routeIdentity = _routeIdentity, frames = _frames, trace = _trace
+            impact = ImpactReport(), death = _deathChecks, budget = _budgetChecks, routeIdentity = _routeIdentity, frames = _frames, trace = _trace
         };
         File.WriteAllText(Path.Combine(_directory, "presentation.json"),
             JsonSerializer.Serialize(result, new JsonSerializerOptions { WriteIndented = true }));
@@ -402,10 +403,11 @@ public partial class ExpeditionSpatialPresentationCheck : Node
         var numbers = Stage.Hud.SpatialNumbers().ToArray();
         foreach (var target in expected)
         {
-            var number = numbers.SingleOrDefault(n => n.Id == target.Id);
+            // A blow merged into a growing number is covered by that number and its running total.
+            var number = numbers.SingleOrDefault(n => n.Ids.Contains(target.Id));
             var safe = new Rect2(Vector2.One * BrassUi.S(6), Stage.Hud.Size - Vector2.One * BrassUi.S(12));
             bool visible = number.Actor == target.Actor && number.Identity != 0 &&
-                number.Identity == Stage.EnemyIdentity(target.Actor) && number.Text == target.Text &&
+                number.Identity == Stage.EnemyIdentity(target.Actor) && (number.Text == target.Text || number.Ids.Count > 1) &&
                 number.Visible && number.Rect.HasArea() && safe.Encloses(number.Rect) &&
                 number.Placement is not ("no-safe-space" or "ambiguous-target") &&
                 numbers.All(other => other.Id == number.Id || !other.Visible || !number.Rect.Intersects(other.Rect));
@@ -526,7 +528,7 @@ public partial class ExpeditionSpatialPresentationCheck : Node
                 visible = Field(p.GetType(), "Visible").GetValue(p)
             }).ToArray(),
             numbers = hud.SpatialNumbers().Select(n => new { n.Id, n.Actor, n.Identity, n.Text, n.Visible,
-                rect = RectOf(n.Rect), n.Placement, age = visualSeconds - n.At }).ToArray()
+                rect = RectOf(n.Rect), n.Placement, age = visualSeconds - n.At, ids = n.Ids.ToArray(), n.Tier, n.Size }).ToArray()
         };
     }
 
