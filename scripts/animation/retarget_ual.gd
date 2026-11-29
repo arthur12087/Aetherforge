@@ -39,7 +39,12 @@ const CHILD := {
 const JOG := {"src": "UAL1", "clips": ["Jog_Fwd_Loop"], "loop": true, "speed": 0.8, "stride": 5.0, "stride_scale": 0.6, "torso_scale": 0.5}
 # Hit reactions keep the arms of the idle (weapon/shield stay up) and take
 # hips, spine, head and legs from the unarmed source reaction.
-const JOG_READY := {"src": "UAL1", "clips": ["Jog_Fwd_Loop"], "loop": true, "speed": 0.8, "stride": 5.0, "stride_scale": 0.6, "arms_from": "idle", "upper_from_idle": true}
+# Gunner march: the rifle rides one-handed at the hip, muzzle forward and down,
+# while the free arm swings with the jog and the torso keeps half its bob. The
+# earlier version froze both arms and the torso in the two-handed pistol aim,
+# which read as running while aiming.
+const JOG_RIFLE_HIP := {"src": "UAL1", "clips": ["Jog_Fwd_Loop"], "loop": true, "speed": 0.8, "stride": 5.0, "stride_scale": 0.6,
+	"torso_scale": 0.5, "arm_scale": {"L": 0.7, "R": 0.2}, "aim_dir": [0.12, -0.42, 1.0], "aim_hold": 0.85}
 const HIT := {"src": "UAL1", "clips": ["Hit_Chest"], "arms_from": "idle"}
 const HIT_HEAD := {"src": "UAL1", "clips": ["Hit_Head"], "arms_from": "idle"}
 const HIT_HEAVY := {"src": "UAL1", "clips": ["Hit_Chest"], "speed": 0.7, "arms_from": "idle"}
@@ -62,8 +67,7 @@ const CLIPS := {
 	},
 	"ally-02-gunner": {
 		"idle": {"src": "UAL1", "clips": ["Pistol_Idle_Loop"], "loop": true},
-		# Advances with the rifle ready: a swinging rifle leaves the envelope.
-		"march": JOG_READY,
+		"march": JOG_RIFLE_HIP,
 		"attack_ranged": {"src": "UAL1", "clips": ["Pistol_Shoot"], "impact": "auto"},
 		"hurt": HIT,
 		"hurt_head": HIT_HEAD,
@@ -217,6 +221,7 @@ func retarget_character(character: String) -> Dictionary:
 	if AIM.has(character):
 		var aim: Dictionary = build_clip(AIM[character], specs[AIM[character]], rig)
 		rig.hand_fix = aim_fix(wrapper, skeleton, aim)
+		rig.barrel = barrel_in_hand(wrapper)
 		result["hand_fix"] = [rig.hand_fix.x, rig.hand_fix.y, rig.hand_fix.z, rig.hand_fix.w]
 	var library := {}
 	for name: String in specs:
@@ -229,6 +234,13 @@ func retarget_character(character: String) -> Dictionary:
 		result["written"] = true
 		result["framing"] = await update_framing(path)
 	return result
+
+
+func barrel_in_hand(wrapper: Node3D) -> Vector3:
+	var socket := wrapper.find_children("Socket_Weapon_R", "BoneAttachment3D", true, false)[0] as BoneAttachment3D
+	var weapon := socket.get_child(0) as Node3D
+	var muzzle := weapon.find_child("Muzzle", true, false) as Node3D
+	return (weapon.transform * muzzle.position).normalized()
 
 
 func aim_fix(wrapper: Node3D, skeleton: Skeleton3D, aim: Dictionary) -> Quaternion:
@@ -361,6 +373,42 @@ func build_clip(name: String, spec: Dictionary, rig: Dictionary) -> Dictionary:
 				poses[frame][bone] = Transform3D(Basis(t.basis.get_rotation_quaternion().slerp(
 					held.basis.get_rotation_quaternion(), blend)), t.origin)
 		# Panels that depend on arms/legs do not, so nothing else is recomputed.
+	if spec.has("arm_scale"):
+		# Per-side arm swing: bones move toward their cycle mean (1 = source swing).
+		var scales: Dictionary = spec.arm_scale
+		for bone in target.get_bone_count():
+			var bone_name := target.get_bone_name(bone)
+			var side := bone_name.right(1)
+			var arm := bone_name.begins_with("Shoulder_") or bone_name.contains("Arm_") or bone_name.begins_with("Hand_")
+			if not arm or not scales.has(side):
+				continue
+			var k: float = scales[side]
+			var reference: Quaternion = (poses[0][bone] as Transform3D).basis.get_rotation_quaternion()
+			var sum := Vector4.ZERO
+			for frame in frames:
+				var q: Quaternion = (poses[frame][bone] as Transform3D).basis.get_rotation_quaternion()
+				if q.dot(reference) < 0:
+					q = -q
+				sum += Vector4(q.x, q.y, q.z, q.w)
+			sum = sum.normalized()
+			var mean := Quaternion(sum.x, sum.y, sum.z, sum.w)
+			for frame in frames:
+				var t: Transform3D = poses[frame][bone]
+				poses[frame][bone] = Transform3D(Basis(mean.slerp(t.basis.get_rotation_quaternion(), k)), t.origin)
+	if spec.has("aim_dir") and rig.has("barrel"):
+		# The barrel is steered toward aim_dir (skeleton space, +Z = rig front)
+		# on every frame, so torso twist and bob do not wave the rifle around;
+		# aim_hold < 1 keeps that share of the steering and leaves some sway.
+		var aim_dir: Vector3 = Vector3(spec.aim_dir[0], spec.aim_dir[1], spec.aim_dir[2]).normalized()
+		var hold: float = spec.get("aim_hold", 1.0)
+		var barrel: Vector3 = rig.barrel
+		for frame in frames:
+			var h: Quaternion = globals(target, poses[frame])[weapon_hand].basis.get_rotation_quaternion()
+			var current: Vector3 = (h * barrel).normalized()
+			var wanted: Vector3 = current.slerp(aim_dir, hold).normalized()
+			var extra := Quaternion(barrel, (h.inverse() * wanted).normalized())
+			var t: Transform3D = poses[frame][weapon_hand]
+			poses[frame][weapon_hand] = Transform3D(Basis(t.basis.get_rotation_quaternion() * extra), t.origin)
 
 	# Shorter strides: leg bones move toward their cycle mean.
 	if spec.has("stride_scale"):
