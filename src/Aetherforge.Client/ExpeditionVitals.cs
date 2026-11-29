@@ -512,7 +512,9 @@ public partial class ExpeditionVitals : Control
             number.Candidate = candidate; number.Visible = true;
             number.Placement = candidate == SpatialStationaryCandidate ? "stationary-side" : "placed";
             float age = Math.Clamp((float)((PresentationElapsed - number.At) / NumberLife), 0, 1);
-            number.Rect = new Rect2(travel.Position + Vector2.Down * (rise * (1 - age)),
+            // Fast launch, soft landing; the whole travel stays inside the validated channel.
+            float remaining = ImpactFeelOptions.ReduceMotion || BrassMotion.Reduced ? 0 : (1 - age) * (1 - age) * (1 - age);
+            number.Rect = new Rect2(travel.Position + Vector2.Down * (rise * remaining),
                 new Vector2(travel.Size.X, travel.Size.Y - rise));
             return true;
         }
@@ -774,7 +776,15 @@ public partial class ExpeditionVitals : Control
         float progress = (float)((PresentationElapsed - number.At) / NumberLife);
         float alpha = 1 - Math.Clamp((progress - .75f) / .25f, 0, 1);
         var color = number.Heal ? BrassUi.Ether.Lightened(.25f) : BrassUi.Linen;
+        // Pop: start at 70 %, overshoot to the reserved size, settle at 92 %. Drawing never
+        // leaves number.Rect, so the placement guarantees for targets and HP still hold.
+        bool still = ImpactFeelOptions.ReduceMotion || BrassMotion.Reduced;
+        float scale = still ? 1 : NumberPop(progress);
+        if (!ImpactFeelOptions.ReduceFlashes && progress < .12f)
+            color = color.Lerp(Colors.White, 1 - Math.Clamp(progress / .12f, 0, 1));
         color.A = alpha;
+        var center = rect.GetCenter();
+        DrawSetTransform(center - center * scale, 0, Vector2.One * scale);
         var background = BrassUi.Soot; background.A = alpha;
         DrawRect(rect, background);
         var marker = rect.Position + new Vector2(U(8), rect.Size.Y / 2);
@@ -789,5 +799,16 @@ public partial class ExpeditionVitals : Control
         }
         DrawString(_strong, rect.Position + new Vector2(U(17), U(2) + _strong.GetAscent(_numberSize)), number.Text,
             HorizontalAlignment.Left, -1, _numberSize, color);
+        DrawSetTransform(Vector2.Zero, 0, Vector2.One);
+    }
+
+    /// <summary>Scale of a combat number over its life; never above 1 so it stays inside its rect.</summary>
+    internal static float NumberPop(float progress)
+    {
+        const float rest = .92f;
+        if (progress <= 0) return .70f;
+        if (progress < .09f) return Mathf.Lerp(.70f, 1f, 1 - (1 - progress / .09f) * (1 - progress / .09f));
+        if (progress < .22f) return Mathf.Lerp(1f, rest, Mathf.SmoothStep(0, 1, (progress - .09f) / .13f));
+        return rest;
     }
 }

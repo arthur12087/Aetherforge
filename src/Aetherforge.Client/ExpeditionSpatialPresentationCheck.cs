@@ -55,6 +55,7 @@ public partial class ExpeditionSpatialPresentationCheck : Node
                 await CheckMarchNameplates();
                 CheckNaturalEntrada();
             }
+            await CheckImpactFeel();
             Require(_differences.Count == 0, string.Join(" | ", _differences.Take(4)));
             _verified.Add("29-D and 30-B visible throughout all 20 active samples");
         }
@@ -76,7 +77,7 @@ public partial class ExpeditionSpatialPresentationCheck : Node
             restoreMs = _restoreMs,
             all = Metrics(_frames), navigation = Metrics(_frames.Where(f => f.Phase == "March")),
             combat = Metrics(_frames.Where(f => f.Phase == "Combat")),
-            frames = _frames, trace = _trace
+            impact = ImpactReport(), frames = _frames, trace = _trace
         };
         File.WriteAllText(Path.Combine(_directory, "presentation.json"),
             JsonSerializer.Serialize(result, new JsonSerializerOptions { WriteIndented = true }));
@@ -466,6 +467,7 @@ public partial class ExpeditionSpatialPresentationCheck : Node
                 Graphical ? RenderingServer.ViewportGetMeasuredRenderTimeCpu(viewport) : 0,
                 Graphical ? RenderingServer.ViewportGetMeasuredRenderTimeGpu(viewport) : 0));
             _wall = start;
+            MeasureImpact(frame);
         }
         if (label != null || frame.Confirmed.Count > 0) Trace(frame, label ?? "route");
         return frame;
