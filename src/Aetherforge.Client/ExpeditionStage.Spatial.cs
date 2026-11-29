@@ -71,7 +71,7 @@ public partial class ExpeditionStage
         {
             if (entry.Kind == "ActionResolved" && entry.Spatial is { EffectiveAmount: > 0 } impact &&
                 impact.Action?.Profile != ExpeditionActionProfile.Infusion)
-                Actor(entry.Target)?.OnEvent(impact.IsLethal ? "kill" : "hurt", impact.AtUs / 1e6);
+                Actor(entry.Target)?.OnSpatialImpact(impact);
         }
         _heavyPreparation.Visible = false;
         foreach (var pose in spatial.Actors)

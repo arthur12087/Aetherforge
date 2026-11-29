@@ -11,7 +11,11 @@ internal sealed class TrialAllyVisual
     internal static readonly string[] Roles = { "Guarda", "Pistoleiro", "Alquimista" };
     private static readonly string[] Assets = { "ally-01-guard", "ally-02-gunner", "ally-03-alchemist" };
     private const double BlendSeconds = .085;
-    private const double MarchStrideMetres = 2.8 * (25.0 / 30.0);
+    // Spatial crossfades: locomotion and returns to rest are slower than the
+    // reactive entries so stance changes read without delaying hits.
+    private const double SettleBlendSeconds = .18, ActionBlendSeconds = .08, HurtBlendSeconds = .05,
+        DeathBlendSeconds = .10;
+    private const long ShieldWindowUs = 800_000;
     private readonly AnimationPlayer _player;
     private readonly Skeleton3D _skeleton;
     private readonly MeshInstance3D _body;
@@ -31,8 +35,12 @@ internal sealed class TrialAllyVisual
     internal float CoveragePixels { get; private set; }
     internal int BodyTriangles => _body.Mesh.GetFaces().Length / 3;
 
+    internal int Transitions { get; private set; }
+    internal float LastTransitionJump { get; private set; }
+
+    // BlendAge counts from the transition; Blend is that transition's duration.
     internal readonly record struct State(string Clip, long Cue, double Sample, double BlendAge,
-        Transform3D[]? BlendFrom, Vector3 Position, float Yaw, int Lod);
+        Transform3D[]? BlendFrom, Vector3 Position, float Yaw, int Lod, double Blend = BlendSeconds, long BlendStartUs = 0);
     internal readonly record struct Joint(Vector3 Position, Quaternion Rotation, Vector3 Scale);
     internal sealed record Snapshot(State State, Joint[] Joints);
 
@@ -140,22 +148,20 @@ internal sealed class TrialAllyVisual
             }
             else if (!encounter.ActionWasCancelled(actor) && encounter.Action(actor) is TrialAction action)
             {
-                (clip, double marker) = action.Kind switch
+                clip = action.Kind switch
                 {
-                    TrialActionKind.Melee => ("attack_melee", .38),
-                    TrialActionKind.Ranged => ("attack_ranged", .20),
-                    _ => ("cast_heal", .40)
+                    TrialActionKind.Melee => "attack_melee",
+                    TrialActionKind.Ranged => "attack_ranged",
+                    _ => "cast_heal"
                 };
                 cue = action.StartUs;
-                phase = now < action.ImpactUs
-                    ? marker * (now - cue) / (action.ImpactUs - cue)
-                    : marker + (Length(clip) - marker) * (now - action.ImpactUs) / (action.EndUs - action.ImpactUs);
+                phase = ActionPhase(clip, now, cue, action.ImpactUs, action.EndUs);
             }
-            else if (actor == 0 && encounter.ShieldAtUs >= 0 && now - encounter.ShieldAtUs < 800000)
+            else if (actor == 0 && encounter.ShieldAtUs >= 0 && now - encounter.ShieldAtUs < ShieldWindowUs)
             {
                 clip = "shield_brace"; cue = encounter.ShieldAtUs; phase = (now - cue) / 1e6;
             }
-            else if (received is TrialImpact hit && hit.After < hit.Before && now - hit.AtUs < 466667)
+            else if (received is TrialImpact hit && hit.After < hit.Before && now - hit.AtUs < Length("hurt") * 1e6)
             {
                 clip = "hurt"; cue = hit.AtUs; phase = (now - cue) / 1e6;
             }
@@ -166,7 +172,7 @@ internal sealed class TrialAllyVisual
             previous.Yaw + Mathf.Clamp(turn, -(float)(Math.Tau * 2 * delta), (float)(Math.Tau * 2 * delta));
         bool changed = previous.Clip != clip || previous.Cue != cue;
         if (clip == "idle") phase = ((changed ? 0 : previous.Sample) + delta) % Length(clip);
-        if (clip == "march") phase = ((changed ? 0 : previous.Sample) + travelled / MarchStrideMetres * Length(clip)) % Length(clip);
+        if (clip == "march") phase = ((changed ? 0 : previous.Sample) + travelled / MarchStride * Length(clip)) % Length(clip);
         // A death starts directly at the reviewed fall. Blending from an
         // unrelated action could pull the corrected falling mesh into the floor.
         var from = changed ? clip == "death" ? null : CaptureBones() : previous.BlendFrom;
@@ -175,44 +181,96 @@ internal sealed class TrialAllyVisual
         Apply(pivot, new State(clip, cue, phase, blendAge, from, position, yaw, Lod));
     }
 
+    /// <summary>
+    /// Spatial poses stay sampled from absolute time: the clip phase never
+    /// accumulates frame deltas, so the authoritative impact lands on the clip's
+    /// "impact" marker. Clip changes crossfade from the pose on screen; the blend
+    /// clock starts at the first frame that shows the new clip, so that frame is
+    /// the previous pose (no jump) and pause keeps both clip and blend frozen.
+    /// </summary>
     internal void PresentSpatial(Node3D pivot, Vector3 position, float yaw, long now,
-        ExpeditionSpatialActor actor, bool alive, long shieldAt, double hurtAt, double deathAt)
+        ExpeditionSpatialActor actor, bool alive, long shieldAt, double hurtAt, double deathAt,
+        string hurtClip = "hurt", bool snap = false)
     {
+        var previous = Pose;
         string clip = actor.Moving ? "march" : "idle";
         long cue = -1;
-        double phase = 0;
+        double phase = 0, blend = SettleBlendSeconds;
+        long hurt = (long)Math.Round(hurtAt * 1e6);
+        if (!_player.HasAnimation(hurtClip)) hurtClip = "hurt";
         if (!alive)
         {
-            clip = "death";
+            clip = "death"; blend = DeathBlendSeconds;
             cue = deathAt < 0 ? now - 700_000 : (long)Math.Round(deathAt * 1e6);
             phase = (now - cue) / 1e6;
         }
-        else if (actor.Action is { } action && !actor.ActionCancelled)
+        else if (actor.Action is { } action && !actor.ActionCancelled && now < action.RecoveryEndUs)
         {
-            (clip, double marker) = action.Profile switch
+            clip = action.Profile switch
             {
-                ExpeditionActionProfile.Guard => ("attack_melee", .38),
-                ExpeditionActionProfile.Gunner => ("attack_ranged", .20),
-                ExpeditionActionProfile.Alchemist when _player.HasAnimation("attack_ranged") => ("attack_ranged", .20),
-                _ => ("cast_heal", .40)
+                // Repeated swings alternate A/B by the authoritative action id.
+                ExpeditionActionProfile.Guard => action.Id % 2 == 1 && _player.HasAnimation("attack_melee_b")
+                    ? "attack_melee_b" : "attack_melee",
+                ExpeditionActionProfile.Gunner => "attack_ranged",
+                ExpeditionActionProfile.Alchemist when _player.HasAnimation("attack_ranged") => "attack_ranged",
+                _ => "cast_heal"
             };
             cue = action.StartedAtUs;
-            phase = now < action.ImpactAtUs ? marker * (now - cue) / (action.ImpactAtUs - cue) :
-                marker + (Length(clip) - marker) * (now - action.ImpactAtUs) / (action.RecoveryEndUs - action.ImpactAtUs);
+            phase = ActionPhase(clip, now, cue, action.ImpactAtUs, action.RecoveryEndUs);
+            // Leave most of the windup to the clip's own anticipation.
+            blend = Math.Min(ActionBlendSeconds, .5 * (action.ImpactAtUs - cue) / 1e6);
         }
-        else if (shieldAt >= 0 && now - shieldAt < 800_000)
+        else if (shieldAt >= 0 && now - shieldAt < ShieldWindowUs)
         {
-            clip = "shield_brace"; cue = shieldAt; phase = (now - cue) / 1e6;
+            clip = "shield_brace"; cue = shieldAt; phase = (now - cue) / 1e6; blend = ActionBlendSeconds;
         }
-        else if (now / 1e6 - hurtAt < .466667)
+        else if (now >= hurt && now - hurt < Length(hurtClip) * 1e6)
         {
-            clip = "hurt"; cue = (long)Math.Round(hurtAt * 1e6); phase = (now - cue) / 1e6;
+            clip = hurtClip; cue = hurt; phase = (now - cue) / 1e6; blend = HurtBlendSeconds;
         }
         if (cue < 0) phase = now / 1e6 % Length(clip);
-        Apply(pivot, new State(clip, cue, phase, BlendSeconds, null, position, yaw, Lod));
+
+        if (snap || previous.Clip == null)
+        {
+            Apply(pivot, new State(clip, cue, phase, blend, null, position, yaw, Lod, blend, now));
+            return;
+        }
+        if (previous.Clip != clip || previous.Cue != cue)
+        {
+            var from = CaptureBones();
+            var shown = JointPositions();
+            Apply(pivot, new State(clip, cue, phase, blend, null, position, yaw, Lod, blend, now));
+            var target = JointPositions();
+            LastTransitionJump = shown.Zip(target, (a, b) => a.DistanceTo(b)).Max();
+            Transitions++;
+            Apply(pivot, new State(clip, cue, phase, 0, from, position, yaw, Lod, blend, now));
+            return;
+        }
+        double age = (now - previous.BlendStartUs) / 1e6;
+        Apply(pivot, previous with { Sample = phase, BlendAge = Math.Max(0, age),
+            BlendFrom = age >= previous.Blend ? null : previous.BlendFrom, Position = position, Yaw = yaw, Lod = Lod });
     }
 
+    /// <summary>Windup maps start..impact onto 0..impact marker and recovery maps
+    /// impact..end onto the impact..settle markers of the clip.</summary>
+    private double ActionPhase(string clip, long now, long start, long impactUs, long endUs)
+    {
+        var animation = _player.GetAnimation(clip);
+        double impact = animation.HasMarker("impact") ? animation.GetMarkerTime("impact") : animation.Length * .45;
+        double settle = animation.HasMarker("settle") ? animation.GetMarkerTime("settle") : animation.Length;
+        return now < impactUs
+            ? impact * (now - start) / Math.Max(1, impactUs - start)
+            : impact + (settle - impact) * Math.Min(1, (now - impactUs) / (double)Math.Max(1, endUs - impactUs));
+    }
+
+    // Retargeted march clips carry their stride; trial march advances by distance.
+    private double MarchStride => _player.GetAnimation("march").HasMeta("stride_m")
+        ? _player.GetAnimation("march").GetMeta("stride_m").AsDouble() : 2.8 * (25.0 / 30.0);
+
     private double Length(string clip) => _player.GetAnimation(clip).Length;
+
+    internal Vector3[] JointPositions() => Enumerable.Range(0, _skeleton.GetBoneCount())
+        .Select(bone => _skeleton.GetBoneGlobalPose(bone).Origin).ToArray();
 
     private Transform3D[] CaptureBones() => Enumerable.Range(0, _skeleton.GetBoneCount())
         .Select(bone => _skeleton.GetBonePose(bone)).ToArray();
@@ -222,7 +280,9 @@ internal sealed class TrialAllyVisual
         _player.Seek(Math.Clamp(Pose.Sample, 0, Length(Pose.Clip)), true, true);
         if (Pose.BlendFrom is { } from)
         {
-            float amount = (float)Math.Clamp(Pose.BlendAge / BlendSeconds, 0, 1);
+            // Smoothstep keeps both ends of the crossfade free of velocity jumps.
+            float amount = (float)Math.Clamp(Pose.BlendAge / Pose.Blend, 0, 1);
+            amount = amount * amount * (3 - 2 * amount);
             for (int i = 0; i < from.Length; i++)
                 _skeleton.SetBonePose(i, from[i].InterpolateWith(_skeleton.GetBonePose(i), amount));
         }
