@@ -16,6 +16,9 @@ public partial class ExpeditionAudio : Node
 
     internal const string SfxBusName = "CombatSfx", AmbientBusName = "CombatAmbient", UiBusName = "CombatUi";
     internal const float AmbientDb = -26, DuckDepthDb = -7, SfxTrimDb = 3, UiTrimDb = 2;
+    /// <summary>Big events (Foreman slam and death, stage-clearing kill) duck the other SFX voices.</summary>
+    internal const float SfxDuckDb = -4.5f;
+    internal const double SfxDuckHold = .22, SfxDuckRelease = .15;
     private const int SfxVoices = 16, UiVoices = 4;
     private const long FreshUs = 250_000, StepCadenceUs = 460_000;
     private const double DuckHold = .28, DuckAttackDbPerSecond = 230, DuckReleaseDbPerSecond = 12;
@@ -30,16 +33,20 @@ public partial class ExpeditionAudio : Node
         public int Priority;
         public ulong Serial, Frame;
         public string Layer = "";
+        public float BaseDb;
+        public bool Ducks;
     }
 
     private ExpeditionSimulation _simulation = null!;
     private readonly List<Voice> _sfx = new(), _ui = new();
-    private readonly List<(double Remaining, CueLayer Layer, uint Seed)> _pending = new();
+    private readonly List<(double Remaining, CueLayer Layer, uint Seed, bool Ducks)> _pending = new();
     private readonly Dictionary<string, int> _lastVariant = new();
     private readonly long[] _nextStepUs = new long[3];
     private AudioStreamPlayer? _room;
     private int _lastEvent, _sfxBus = -1, _ambientBus = -1, _uiBus = -1;
-    private double _lastTime, _nextStep, _duckDb, _duckHold;
+    private double _lastTime, _nextStep, _duckDb, _duckHold, _sfxDuckAge = double.MaxValue;
+    internal double SfxDuckApplied { get; private set; }
+    internal int SfxDucks { get; private set; }
     private long _lastPresentedUs;
     private ulong _serial;
     private bool _frozen;
@@ -210,13 +217,24 @@ public partial class ExpeditionAudio : Node
     private void Trigger(CombatCue cue, uint seed)
     {
         var rng = new CombatSoundBank.Rng(seed * 2654435761u ^ CombatSoundBank.Hash(cue.Name));
+        if (cue.Duck) { _duckHold = DuckHold; _sfxDuckAge = 0; SfxDucks++; }
         foreach (var layer in cue.Layers)
         {
             uint layerSeed = rng.Next();
-            if (layer.DelayMs <= 0) PlayLayer(layer, layerSeed);
-            else _pending.Add((layer.DelayMs / 1000.0, layer, layerSeed));
+            // The big event's own leading layers are what the rest makes room for.
+            bool ducks = cue.Duck && layer.Priority >= 4;
+            if (layer.DelayMs <= 0) PlayLayer(layer, layerSeed, ducks);
+            else _pending.Add((layer.DelayMs / 1000.0, layer, layerSeed, ducks));
         }
-        if (cue.Duck) _duckHold = DuckHold;
+    }
+
+    /// <summary>SFX duck depth (dB, negative) at a time since the big event: fast attack, hold, release.</summary>
+    internal static double SfxDuckAt(double age)
+    {
+        if (age < 0 || age >= SfxDuckHold + SfxDuckRelease) return 0;
+        if (age < .01) return SfxDuckDb * age / .01;
+        if (age < SfxDuckHold) return SfxDuckDb;
+        return SfxDuckDb * (1 - (age - SfxDuckHold) / SfxDuckRelease);
     }
 
     private void AdvancePending(double delta)
@@ -228,11 +246,11 @@ public partial class ExpeditionAudio : Node
             item.Remaining -= delta;
             if (item.Remaining > 0) { _pending[i] = item; continue; }
             _pending.RemoveAt(i);
-            if (!Muted) PlayLayer(item.Layer, item.Seed);
+            if (!Muted) PlayLayer(item.Layer, item.Seed, item.Ducks);
         }
     }
 
-    private void PlayLayer(CueLayer layer, uint seed)
+    private void PlayLayer(CueLayer layer, uint seed, bool ducks = false)
     {
         if (s_streams == null || !s_streams.TryGetValue(layer.Layer, out var variants)) return;
         var pool = layer.Bus == SoundBus.Ui ? _ui : _sfx;
@@ -244,7 +262,9 @@ public partial class ExpeditionAudio : Node
         int variant = PickVariant(layer.Layer, variants.Length, seed);
         float semitones = layer.PitchJitter * (float)((seed % 2001) / 1000.0 - 1);
         voice.Player.Stream = variants[variant];
-        voice.Player.VolumeDb = layer.Db + TrimDb(layer.Bus);
+        voice.BaseDb = layer.Db + TrimDb(layer.Bus);
+        voice.Ducks = ducks || layer.Bus != SoundBus.Sfx;
+        voice.Player.VolumeDb = voice.BaseDb + (voice.Ducks ? 0 : (float)SfxDuckAt(_sfxDuckAge));
         voice.Player.PitchScale = Mathf.Pow(2, semitones / 12f);
         voice.Priority = layer.Priority;
         voice.Serial = ++_serial;
@@ -279,6 +299,11 @@ public partial class ExpeditionAudio : Node
 
     private void UpdateDuck(double delta)
     {
+        if (!_frozen && _sfxDuckAge < 10) _sfxDuckAge += delta;
+        float sfx = (float)SfxDuckAt(_sfxDuckAge);
+        SfxDuckApplied = Math.Min(SfxDuckApplied, sfx);
+        foreach (var v in _sfx)
+            if (v.Player.Playing && !v.Ducks) v.Player.VolumeDb = v.BaseDb + sfx;
         _duckHold = Math.Max(0, _duckHold - delta);
         double target = _duckHold > 0 ? DuckDepthDb : 0;
         _duckDb = target < _duckDb
@@ -302,6 +327,7 @@ public partial class ExpeditionAudio : Node
         _pending.Clear();
         Array.Clear(_nextStepUs);
         _duckHold = 0;
+        _sfxDuckAge = double.MaxValue;
     }
 
     public override void _UnhandledKeyInput(InputEvent e)

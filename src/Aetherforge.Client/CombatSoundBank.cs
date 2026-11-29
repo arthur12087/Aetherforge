@@ -246,6 +246,68 @@ internal static class CombatSoundBank
             }
             return b;
         });
+        // GAMELAB-88 phase 3, the enemy's voice (all synthesized here, original material).
+        // Rat yelp: a short 60-120 ms chirp that enters right after the blow's transient.
+        Add("rat.yelp", 4, -4, r =>
+        {
+            double length = .06 + .06 * r.Unit();
+            var b = Buf(length);
+            double phase = 0, f0 = 2700 * r.J(.06), f1 = 3700 * r.J(.06), drop = 1900 * r.J(.08);
+            for (int i = 0; i < b.Length; i++)
+            {
+                double t = i / (double)Rate, k = t / length;
+                // Up-sweep then a quick fall: a pinched "eek", not a sustained squeak.
+                double f = k < .45 ? f0 + (f1 - f0) * (k / .45) : f1 - (f1 - drop) * ((k - .45) / .55);
+                phase += Tau * f / Rate;
+                double env = Math.Min(1, t / .004) * Math.Pow(1 - k, 1.4);
+                b[i] += (float)((Math.Sin(phase) + .35 * Math.Sin(2 * phase) + .12 * Math.Sin(3 * phase)) * env * .6);
+            }
+            NoiseBurst(b, r, 0, 5200, .006, .25, true);
+            return b;
+        });
+        // Foreman under a heavy blow: loose armour plates rattle, and a low grunt.
+        Add("foreman.clank", 3, -2, r =>
+        {
+            var b = Buf(.42);
+            Modal(b, 0, r, new[] { 340.0, 760, 1230, 2050, 2890 }, new[] { .16, .11, .08, .05, .035 }, new[] { .5, .42, .3, .2, .12 }, .06);
+            for (int k = 0; k < 4; k++)
+            {
+                double at = .025 + k * .028 * r.J(.25);
+                Modal(b, at, r, new[] { r.Range(900, 1500), r.Range(1900, 2700) }, new[] { .03, .02 }, new[] { .3 * (1 - k * .18), .18 }, .05);
+                Click(b, at, r, 2400, .003, .25);
+            }
+            Drive(b, 1.3);
+            return b;
+        });
+        Add("foreman.grunt", 3, -3, r =>
+        {
+            var b = Buf(.34);
+            double phase = 0, f0 = 96 * r.J(.06), f1 = 74 * r.J(.06);
+            var formant = new Biquad(); formant.BandPass(470 * r.J(.08), 2.2);
+            var chest = new Biquad(); chest.BandPass(190 * r.J(.08), 1.4);
+            for (int i = 0; i < b.Length; i++)
+            {
+                double t = i / (double)Rate, k = Math.Min(1, t / .3);
+                phase += Tau * (f0 + (f1 - f0) * k) / Rate;
+                // Rough sawtooth voice with a slow sub-harmonic roughness, shaped into a short "hhrn".
+                double saw = 2 * (phase / Tau - Math.Floor(phase / Tau + .5));
+                double rough = 1 + .35 * Math.Sin(Tau * 31 * t);
+                double env = Math.Min(1, t / .015) * Math.Exp(-t / .14);
+                double voice = saw * rough * env + r.Signed() * env * .12;
+                b[i] += (float)(formant.Run(voice) * 1.6 + chest.Run(voice) * 1.1);
+            }
+            Drive(b, 1.8);
+            return b;
+        });
+        // Sub weight around 80 Hz, so heavy blows still read on laptop speakers (with the body's harmonics).
+        Add("impact.sub", 3, -1, r =>
+        {
+            var b = Buf(.36);
+            Thump(b, 0, 118 * r.J(.05), 76 * r.J(.04), .028, .085, 1);
+            // A touch of second harmonic keeps the pitch audible where 80 Hz itself rolls off.
+            Thump(b, 0, 236 * r.J(.05), 152, .02, .035, .22);
+            return b;
+        });
         Add("rat.bite", 4, -2, r =>
         {
             var b = Buf(.18);

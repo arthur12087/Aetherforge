@@ -28,7 +28,7 @@ public partial class ExpeditionAudioCheck : Node
     public override async void _Ready()
     {
         string? error = null;
-        object? table = null, route = null, bank = null;
+        object? table = null, route = null, bank = null, voices = null;
         try
         {
             Directory.CreateDirectory(_directory);
@@ -36,6 +36,7 @@ public partial class ExpeditionAudioCheck : Node
             _view.SpatialAudio.CueObserved = r => { _records.Add(r); _all.Add((Sim.AttemptId, r)); };
             bank = CheckBank(out var layers);
             route = CheckRoute();
+            voices = CheckVoices(layers);
             table = Measure(layers);
         }
         catch (Exception ex)
@@ -45,7 +46,7 @@ public partial class ExpeditionAudioCheck : Node
         }
         File.WriteAllText(Path.Combine(_directory, "audio.json"), JsonSerializer.Serialize(new
         {
-            passed = error == null, error, verified = _verified, bank, route, cues = table
+            passed = error == null, error, verified = _verified, bank, route, voices, cues = table
         }, new JsonSerializerOptions { WriteIndented = true }));
         GD.Print($"EXPEDITION AUDIO {(error == null ? "PASS" : "FAIL")} checks={_verified.Count}");
         GetTree().Quit(error == null ? 0 : 1);

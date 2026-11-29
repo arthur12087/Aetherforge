@@ -6,7 +6,7 @@ Paleta sonora em camadas para a expedição espacial C2, com mixagem por buses, 
 
 | Arquivo | Papel |
 |---|---|
-| `CombatSoundBank.cs` | Síntese em C# puro, sem Godot: 41 camadas e 144 variações determinísticas, geradas uma vez por processo em thread de fundo (cerca de 0,5 s) |
+| `CombatSoundBank.cs` | Síntese em C# puro, sem Godot: 45 camadas e 157 variações determinísticas, geradas uma vez por processo em thread de fundo (cerca de 0,5 s) |
 | `CombatCueCatalog.cs` | Evento autoritativo → cue: camadas, nível, atraso, bus e prioridade |
 | `ExpeditionAudio.cs` | Buses, pool de vozes, camadas atrasadas, ducking, passos, pausa e mute |
 | `ExpeditionAudioCheck.cs` e `scripts/Test-ExpeditionAudio.ps1` | Verificação headless e medição |
@@ -21,13 +21,21 @@ Cada ação tem três tempos, todos presos a eventos do domínio:
 
 Golpes letais acrescentam a morte e a queda do alvo. O bloqueio do escudo só toca quando o alvo é o Guarda e o escudo cobre o instante do impacto: `PreventedAmount` também inclui a armadura e não serve sozinho. Vitória de etapa, rota concluída e derrota tocam no bus de UI.
 
+### A voz do inimigo (GAMELAB-88, fase 3)
+
+- **Rato**: golpe não letal num rato toca `rat.yelp`, um guincho de 60–120 ms. Ele entra 15 ms depois do transiente do golpe, com pitch aleatório de ±2,2 semitons (cerca de ±13,5 %). Catadores mantêm o `rat.squeak` antigo.
+- **Capataz**: golpe do martelo do Guarda, ou golpe de 30 de dano ou mais, soma `foreman.clank` (armadura) no contato e `foreman.grunt` (grunhido grave) 25 ms depois. Na morte, o grunhido sai e fica `death.foreman`.
+- **Graves**: `impact.sub`, um baque de cerca de 80 Hz, entra no martelo do Guarda, no golpe pesado do Capataz, nos golpes letais em inimigos e nos golpes pesados no Capataz. É uma camada por cue, no nível da razão mais forte.
+- **Mesmo quadro**: todos os transientes de contato do golpe (martelo, material, sub, armadura) têm atraso zero. Só vozes e caudas são atrasadas.
+
 A cada disparo, a variação é escolhida sem repetir a anterior, com pitch aleatório de ±0,2 a ±1,2 semitom por camada. A semente vem do evento e da tentativa, então a mesma rota soa igual em toda reprodução.
 
 ## Mixagem
 
 - **Buses** `CombatSfx`, `CombatAmbient` e `CombatUi` enviam para `Master`. SFX e UI têm passa-alta em 40 Hz e limitador rígido em −1,5 dBFS.
 - **Ganho**: SFX recebe +3 dB e UI +2 dB sobre os níveis do catálogo. O ambiente da caldeira fica em −26 dB.
-- **Ducking**: golpe pesado do Capataz, morte do Capataz e as vinhetas de resultado baixam o ambiente em 7 dB. O ataque é de cerca de 30 ms, a sustentação de 280 ms e o retorno de cerca de 0,6 s.
+- **Ducking**: golpe pesado do Capataz, morte do Capataz, a última morte de cada etapa e as vinhetas de resultado baixam o ambiente em 7 dB. O ataque é de cerca de 30 ms, a sustentação de 280 ms e o retorno de cerca de 0,6 s.
+- **Ducking de SFX (GAMELAB-88)**: nesses mesmos eventos grandes, as outras vozes de SFX baixam 4,5 dB por 220 ms, com ataque de 10 ms e retorno de 150 ms. As camadas principais do próprio evento (prioridade 4 ou mais) e o bus de UI não baixam.
 - **Vozes**: 16 de SFX e 4 de UI. Quando o pool está cheio, a voz de menor prioridade e mais antiga é roubada, desde que a nova tenha prioridade maior ou igual; senão a camada é descartada. Camadas idênticas no mesmo quadro tocam uma vez só.
 - **Passos**: cada aliado em movimento dá um passo a cada 460 ms, defasado por aliado. O volume é −24 dB na marcha e −28 dB em combate.
 
@@ -52,9 +60,9 @@ Tabela de cues, gerada por `Test-ExpeditionAudio.ps1`. Pico e LUFS vêm da rende
 | Cue | Evento | Bus | Camadas (catálogo, atraso, prioridade) | Pico dBFS | LUFS M máx | Na rota | Latência máx ms |
 |---|---|---|---|---|---|---|---|
 | `alchemist.hit.armor` | ActionResolved | SFX | alch.shatter −15 dB p3<br>alch.fizz −26 dB p1<br>impact.armor −19 dB p3 | −10,5 | −21,7 | 5 | 30,0 |
-| `alchemist.hit.flesh` | ActionResolved | SFX | alch.shatter −15 dB p3<br>alch.fizz −26 dB p1<br>impact.flesh −20 dB p3<br>rat.squeak −28 dB +40 ms p1 | −11,6 | −23,5 | 4 | 33,3 |
+| `alchemist.hit.flesh` | ActionResolved | SFX | alch.shatter −15 dB p3<br>alch.fizz −26 dB p1<br>impact.flesh −20 dB p3<br>rat.yelp −20 dB +15 ms p3 | −10,1 | −23,1 | 4 | 33,3 |
 | `alchemist.hit.metal` | ActionResolved | SFX | alch.shatter −15 dB p3<br>alch.fizz −26 dB p1<br>impact.metal −20 dB p3 | −11,4 | −23,7 | 8 | 33,3 |
-| `alchemist.kill.metal` | ActionResolved | SFX | alch.shatter −15 dB p3<br>alch.fizz −26 dB p1<br>impact.metal −20 dB p3<br>death.mech −19 dB +20 ms p4<br>body.fall −24 dB +160 ms p2 | −10,2 | −22,4 | 1 | 16,7 |
+| `alchemist.kill.metal` | ActionResolved | SFX | alch.shatter −15 dB p3<br>alch.fizz −26 dB p1<br>impact.metal −20 dB p3<br>death.mech −19 dB +20 ms p4<br>body.fall −24 dB +160 ms p2<br>impact.sub −15 dB p3 | −7,8 | −20,7 | 1 | 16,7 |
 | `alchemist.ready` | ActionStarted | SFX | alch.uncork −24 dB p1 | −25,0 | −42,8 | 20 | 33,3 |
 | `alchemist.throw` | ActionReleased | SFX | alch.throw −19 dB p2 | −20,0 | −33,4 | 18 | 33,3 |
 | `drone.hit.ally` | ActionResolved | SFX | impact.metal −20 dB p2<br>ally.hurt −19 dB p3 | −13,3 | −29,6 | 12 | 33,3 |
@@ -63,17 +71,17 @@ Tabela de cues, gerada por `Test-ExpeditionAudio.ps1`. Pico e LUFS vêm da rende
 | `foreman.hit.ally` | ActionResolved | SFX | impact.armor −16 dB p3<br>debris −28 dB p0<br>ally.hurt −19 dB p3 | −11,0 | −21,9 | 2 | 20,0 |
 | `foreman.shielded.ally` | ActionResolved | SFX | impact.armor −16 dB p3<br>debris −28 dB p0<br>ally.hurt −19 dB p3<br>shield.block −14 dB p5 | −7,4 | −19,7 | 1 | 20,0 |
 | `foreman.windup` | ActionStarted | SFX | foreman.swing −21 dB p2 | −21,0 | −34,1 | 3 | 33,3 |
-| `foremanheavy.shielded.ally` | ActionResolved | SFX | foreman.slam −9 dB p6<br>slam.tail −21 dB p2<br>ally.hurt −19 dB p3<br>shield.block −14 dB p5 | −4,0 | −13,7 | 1 | 33,3 |
-| `guard.hit.armor` | ActionResolved | SFX | guard.hammer −13 dB p4<br>metal.ring −29 dB p0<br>debris −30 dB p0<br>impact.armor −19 dB p3 | −8,1 | −20,8 | 6 | 26,7 |
-| `guard.hit.flesh` | ActionResolved | SFX | guard.hammer −13 dB p4<br>metal.ring −29 dB p0<br>debris −30 dB p0<br>impact.flesh −20 dB p3<br>rat.squeak −28 dB +40 ms p1 | −8,6 | −21,9 | 9 | 26,7 |
-| `guard.hit.metal` | ActionResolved | SFX | guard.hammer −13 dB p4<br>metal.ring −29 dB p0<br>debris −30 dB p0<br>impact.metal −20 dB p3 | −9,8 | −22,0 | 8 | 10,0 |
+| `foremanheavy.shielded.ally` | ActionResolved | SFX | foreman.slam −9 dB p6<br>slam.tail −21 dB p2<br>ally.hurt −19 dB p3<br>shield.block −14 dB p5<br>impact.sub −11 dB p3 | −0,9 | −13,0 | 1 | 33,3 |
+| `guard.hit.armor` | ActionResolved | SFX | guard.hammer −13 dB p4<br>metal.ring −29 dB p0<br>debris −30 dB p0<br>impact.armor −19 dB p3<br>foreman.clank −17 dB p4<br>foreman.grunt −15 dB +25 ms p4<br>impact.sub −14 dB p3 | −3,5 | −17,3 | 6 | 26,7 |
+| `guard.hit.flesh` | ActionResolved | SFX | guard.hammer −13 dB p4<br>metal.ring −29 dB p0<br>debris −30 dB p0<br>impact.flesh −20 dB p3<br>rat.yelp −20 dB +15 ms p3<br>impact.sub −16 dB p3 | −5,6 | −19,8 | 9 | 26,7 |
+| `guard.hit.metal` | ActionResolved | SFX | guard.hammer −13 dB p4<br>metal.ring −29 dB p0<br>debris −30 dB p0<br>impact.metal −20 dB p3<br>impact.sub −16 dB p3 | −6,4 | −20,5 | 8 | 10,0 |
 | `guard.windup` | ActionStarted | SFX | guard.swing −22 dB p1 | −22,0 | −35,2 | 27 | 33,3 |
-| `gunner.hit.armor` | ActionResolved | SFX | impact.armor −15 dB p3 | −13,0 | −21,3 | 8 | 26,7 |
-| `gunner.hit.flesh` | ActionResolved | SFX | impact.flesh −15 dB p3<br>rat.squeak −28 dB +40 ms p1 | −14,0 | −28,7 | 7 | 30,0 |
+| `gunner.hit.armor` | ActionResolved | SFX | impact.armor −15 dB p3<br>foreman.clank −17 dB p4<br>foreman.grunt −15 dB +25 ms p4<br>impact.sub −14 dB p3 | −5,0 | −17,6 | 8 | 26,7 |
+| `gunner.hit.flesh` | ActionResolved | SFX | impact.flesh −15 dB p3<br>rat.yelp −20 dB +15 ms p3 | −14,0 | −27,5 | 7 | 30,0 |
 | `gunner.hit.metal` | ActionResolved | SFX | impact.metal −15 dB p3 | −14,0 | −28,1 | 8 | 30,0 |
-| `gunner.kill.armor` | ActionResolved | SFX | impact.armor −15 dB p3<br>death.foreman −11 dB +40 ms p6 | −7,1 | −16,4 | 1 | 10,0 |
-| `gunner.kill.flesh` | ActionResolved | SFX | impact.flesh −15 dB p3<br>death.rat −21 dB +30 ms p4<br>body.fall −20 dB +140 ms p3 | −14,0 | −22,1 | 5 | 30,0 |
-| `gunner.kill.metal` | ActionResolved | SFX | impact.metal −15 dB p3<br>death.mech −19 dB +20 ms p4<br>body.fall −24 dB +160 ms p2 | −13,8 | −25,2 | 3 | 30,0 |
+| `gunner.kill.armor` | ActionResolved | SFX | impact.armor −15 dB p3<br>death.foreman −11 dB +40 ms p6<br>impact.sub −15 dB p3 | −5,6 | −15,9 | 1 | 10,0 |
+| `gunner.kill.flesh` | ActionResolved | SFX | impact.flesh −15 dB p3<br>death.rat −21 dB +30 ms p4<br>body.fall −20 dB +140 ms p3<br>impact.sub −15 dB p3 | −7,9 | −19,4 | 5 | 30,0 |
+| `gunner.kill.metal` | ActionResolved | SFX | impact.metal −15 dB p3<br>death.mech −19 dB +20 ms p4<br>body.fall −24 dB +160 ms p2<br>impact.sub −15 dB p3 | −7,7 | −22,3 | 3 | 30,0 |
 | `gunner.ready` | ActionStarted | SFX | gunner.cock −25 dB p1 | −26,0 | −44,1 | 36 | 33,3 |
 | `gunner.shot` | ActionReleased | SFX | gunner.bang −13 dB p4<br>gunner.echo −25 dB p1<br>gunner.mech −23 dB +70 ms p2<br>gunner.casing −28 dB +230 ms p1 | −10,6 | −23,4 | 35 | 30,0 |
 | `march.step` | fora da rota | SFX | step −24 dB p0 | −24,0 | −42,5 | — | — |
@@ -109,6 +117,7 @@ O verificador confere:
 - **Janela oculta**: 1 s sem cue e nada velho ao voltar.
 - **Reinício**: só cues da nova tentativa.
 - **Latência**: no máximo um quadro.
+- **Voz do inimigo (GAMELAB-88)**: guincho do rato de 60–120 ms, até 30 ms depois do transiente e com pitch de 10–15 %; armadura, grunhido e sub nos golpes pesados no Capataz; sub perto de 80 Hz (pico medido por DFT); transientes de contato no mesmo quadro; última morte de cada etapa com ducking; ducking de SFX de 3–6 dB por 150–300 ms.
 
 `audio.json` e `cues/*.wav` ficam em `artifacts/expedition-audio/`. O check de apresentação espacial continua recebendo as mesmas famílias de antes (`rifle`, `metal`, `shield`, `heal`, `steam`) pelos mesmos eventos.
 

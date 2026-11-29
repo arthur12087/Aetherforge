@@ -15,6 +15,12 @@ internal sealed record CombatCue(string Name, string? Category, IReadOnlyList<Cu
 internal static class CombatCueCatalog
 {
     internal const float StepDb = -24, CombatStepDb = -28;
+    /// <summary>Enemy voices enter this soon after the blow's transient (phase 3: at most 30 ms).</summary>
+    internal const float VoiceDelayMs = 15;
+    /// <summary>Rat yelp pitch jitter: 2.2 semitones is about ±13.5 %.</summary>
+    internal const float YelpJitter = 2.2f;
+    /// <summary>A single blow of at least this much damage is "heavy" for the Foreman's voice.</summary>
+    internal const float HeavyBlow = 30;
 
     internal static CombatCue? Resolve(ExpeditionEvent e, ExpeditionReadModel view, bool routeComplete = false)
     {
@@ -112,15 +118,20 @@ internal static class CombatCueCatalog
         bool blocked = impact.PreventedAmount > 0 && Shielded(e.Target, impact.AtUs, view);
         if (impact.EffectiveAmount <= 0 && !blocked) return null;
 
-        var layers = new List<CueLayer>(6);
+        var layers = new List<CueLayer>(8);
         bool duck = false;
         string target = TargetMaterial(e.Target, view);
+        string kind = TargetKind(e.Target, view);
+        // Sub weight (about 80 Hz): one layer per cue, at the level of the heaviest reason for it.
+        float? sub = null;
+        void Sub(float db) => sub = Math.Max(sub ?? -99, db);
         switch (profile)
         {
             case ExpeditionActionProfile.Guard:
                 layers.Add(L("guard.hammer", -13, priority: 4));
                 layers.Add(L("metal.ring", -29, priority: 0));
                 layers.Add(L("debris", -30, priority: 0));
+                Sub(-16);
                 break;
             case ExpeditionActionProfile.Gunner:
                 break; // The bullet itself is the release; the contact is the target material below.
@@ -141,6 +152,7 @@ internal static class CombatCueCatalog
             case ExpeditionActionProfile.ForemanHeavy:
                 layers.Add(new CueLayer("foreman.slam", -9, Priority: 6, PitchJitter: .3f));
                 layers.Add(L("slam.tail", -21, priority: 2));
+                Sub(-11);
                 duck = true;
                 break;
         }
@@ -150,13 +162,23 @@ internal static class CombatCueCatalog
             {
                 case "flesh":
                     layers.Add(L("impact.flesh", profile == ExpeditionActionProfile.Gunner ? -15 : -20, priority: 3));
-                    if (!impact.IsLethal) layers.Add(L("rat.squeak", -28, 40, 1));
+                    // The rat yelps at once (inside 30 ms of the transient), pitch varied about ±13 %.
+                    if (!impact.IsLethal && kind == "rat")
+                        layers.Add(new CueLayer("rat.yelp", -20, VoiceDelayMs, 3, PitchJitter: YelpJitter));
+                    else if (!impact.IsLethal) layers.Add(L("rat.squeak", -28, 40, 1));
                     break;
                 case "metal":
                     layers.Add(L("impact.metal", profile == ExpeditionActionProfile.Gunner ? -15 : -20, priority: 3));
                     break;
                 case "armor":
                     layers.Add(L("impact.armor", profile == ExpeditionActionProfile.Gunner ? -15 : -19, priority: 3));
+                    // A heavy blow on the Foreman: the armour rattles and he grunts.
+                    if (profile == ExpeditionActionProfile.Guard || impact.EffectiveAmount >= HeavyBlow)
+                    {
+                        layers.Add(L("foreman.clank", -17, 0, 4));
+                        if (!impact.IsLethal) layers.Add(new CueLayer("foreman.grunt", -15, VoiceDelayMs + 10, 4, PitchJitter: .5f));
+                        Sub(-14);
+                    }
                     break;
                 case "ally":
                     layers.Add(L("ally.hurt", -19, priority: 3));
@@ -164,6 +186,14 @@ internal static class CombatCueCatalog
             }
 
         if (blocked) layers.Add(new CueLayer("shield.block", -14, Priority: 5));
+        if (impact.IsLethal && e.Target >= 3)
+        {
+            Sub(-15);
+            // The stage's last kill is a big event (slow motion on screen): it ducks the rest.
+            bool cleared = view.SpatialEnemies.Count > 0;
+            foreach (var enemy in view.SpatialEnemies) cleared &= enemy.Health <= 0;
+            duck |= cleared;
+        }
         if (impact.IsLethal)
         {
             switch (target)
@@ -185,6 +215,8 @@ internal static class CombatCueCatalog
                     break;
             }
         }
+        // Every transient lands on the same frame: the sub has no delay.
+        if (sub is { } subDb && impact.EffectiveAmount > 0) layers.Add(L("impact.sub", subDb, 0, 3));
         string name = (profile?.ToString().ToLowerInvariant() ?? "hit") + "." +
             (impact.IsLethal ? "kill" : blocked ? "shielded" : "hit") + "." + target;
         return new CombatCue(name, LegacyCategory(e), layers.ToArray(), duck);
@@ -195,6 +227,12 @@ internal static class CombatCueCatalog
         if (target != 0 || view.Spatial is not { } spatial) return false;
         long from = spatial.Shield.ActivatedAtUs, until = spatial.Shield.ExpiresAtUs;
         return from >= 0 && atUs >= from && atUs < until;
+    }
+
+    internal static string TargetKind(int target, ExpeditionReadModel view)
+    {
+        int index = target - 3;
+        return target >= 3 && index < view.SpatialEnemies.Count ? view.SpatialEnemies[index].Kind : "";
     }
 
     internal static string TargetMaterial(int target, ExpeditionReadModel view)
@@ -219,6 +257,9 @@ internal static class CombatCueCatalog
             new CueLayer("ally.down", -16, 60, 5, PitchJitter: .2f) });
         yield return new CombatCue("gunner.kill.armor", "metal", new[] { L("impact.armor", -15, priority: 3),
             new CueLayer("death.foreman", -11, 40, 6, PitchJitter: .2f) }, true);
+        yield return new CombatCue("guard.hit.armor", "metal", new[] { L("guard.hammer", -13, priority: 4),
+            L("impact.armor", -19, priority: 3), L("foreman.clank", -17, 0, 4),
+            new CueLayer("foreman.grunt", -15, VoiceDelayMs + 10, 4, PitchJitter: .5f), L("impact.sub", -14, 0, 3) });
         yield return new CombatCue("march.step", null, new[] { L("step", StepDb, priority: 0) });
     }
 
