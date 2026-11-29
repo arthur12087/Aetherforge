@@ -283,6 +283,8 @@ public partial class ExpeditionSpatialPresentationCheck : Node
         {
             var frame = Step(sample == 0 ? 0 : .05, null);
             long timeUs = frame.View.Spatial!.SimulationUs;
+            Require(rigs.All(rig => rig.Lod == 0 && rig.BodyTriangles >= 15_000),
+                "Expedition allies keep the High LOD0 body on the compact camera");
             prepared |= rigs[1].Pose.Clip == "idle";
             marching |= rigs[1].Pose.Clip == "march";
             var healthRows = HealthRows();

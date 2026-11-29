@@ -472,8 +472,6 @@ public partial class ExpeditionActor : Node3D
         Pose(visualUs / 1e6, 0, actor.Moving, alive, false, snap && _deathAt < 0);
     }
 
-    internal void UpdateSpatialLod(Camera3D camera) => _rig?.UpdateLod(camera);
-
     internal (Aabb Bounds, Transform3D Transform)? SpatialFraming => _rig == null
         ? null : (_rig.FramingBounds, _rig.Root.GlobalTransform);
 

@@ -97,7 +97,8 @@ public partial class ExpeditionStage
         long start = Stopwatch.GetTimestamp();
         FrameSpatial();
         SpatialCameraMs = Stopwatch.GetElapsedTime(start).TotalMilliseconds;
-        foreach (var actor in _party) actor.UpdateSpatialLod(_camera);
+        // The expedition shows only three allies, so they keep the High LOD0 body even when
+        // the compact 976×180 camera projects them at ~30–40 px (below the trial's 80 px switch).
         _vitals.RefreshSpatial(batch);
     }
 
