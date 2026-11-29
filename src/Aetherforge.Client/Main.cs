@@ -73,7 +73,10 @@ public partial class Main : Node
                 Vector2I? stage = dimensions.Length == 2 && int.TryParse(dimensions[0], out int width) &&
                     int.TryParse(dimensions[1], out int height) && width is >= 480 and <= 1600 && height is >= 100 and <= 450
                     ? new Vector2I(width, height) : null;
-                _expedition.ConfigureSpatialTest(_options.ContainsKey("spatial-prepared"), stage);
+                // "--spatial-level=N" starts the party at level N (1-20); "--spatial-prepared" is level 20.
+                int level = _options.TryGetValue("spatial-level", out var raw) && int.TryParse(raw, out int parsed)
+                    ? Math.Clamp(parsed, 1, 20) : _options.ContainsKey("spatial-prepared") ? 20 : 1;
+                _expedition.ConfigureSpatialTest(level, stage);
                 _expedition.SpatialManualClock = _options.ContainsKey("spatial-presentation-check") || _options.ContainsKey("spatial-audio-check");
             }
             AddChild(_expedition);

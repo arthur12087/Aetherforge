@@ -16,12 +16,13 @@ public partial class ExpeditionView
     internal string PresentedStageTitle => _stageTitle.Text;
     internal string PresentedStageEvent => _stageEvent.Text;
 
-    internal void ConfigureSpatialTest(bool prepared, Vector2I? stageSize)
+    /// <param name="level">Starting party level: 1 is a fresh party, 20 the prepared one.</param>
+    internal void ConfigureSpatialTest(int level, Vector2I? stageSize)
     {
         Simulation = new ExpeditionSimulation(ExpeditionRuleset.SpatialC2, ExpeditionRewards.DefaultSeed);
         _spatialStageSize = stageSize;
-        if (prepared)
-            foreach (var member in Simulation.Party) member.GainExperience(CharacterProgression.SpentExperience(20));
+        if (level > 1)
+            foreach (var member in Simulation.Party) member.GainExperience(CharacterProgression.SpentExperience(level));
     }
 
     private void BindSpatialPresentation()
