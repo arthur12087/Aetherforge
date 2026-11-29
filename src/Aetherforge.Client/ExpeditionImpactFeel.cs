@@ -6,6 +6,9 @@ using Godot;
 /// <summary>Impact families. Each one differs by shape and motion, not only by colour.</summary>
 internal enum ImpactProfile { Common, Heavy, Block, Heal, Shield, Fall, Ricochet }
 
+/// <summary>How a killed enemy leaves: the hammer throws it, a shot topples it, a potion dissolves it.</summary>
+internal enum DeathStyle { Launch, Topple, Dissolve }
+
 /// <summary>Accessibility and comfort switches for combat feedback.</summary>
 internal static class ImpactFeelOptions
 {
@@ -47,6 +50,15 @@ internal sealed class ExpeditionImpactFeel
     internal const long DenseWindowUs = 300_000;
     internal const long JoltStepUs = 16_667, FlashPeakUs = 33_000;
     internal const int SparkCapacity = 96, PuffCapacity = 48, RingCapacity = 16;
+    // Phase 2, death as a reward. Times are measured from the end of the killing blow's stop,
+    // except the vanish, which is measured from the blow itself (the encounter retires its
+    // actors two seconds after the last kill, so every corpse is gone before that).
+    internal const long LaunchPeakUs = 340_000, LaunchBounceUs = 220_000, ToppleUs = 300_000, DissolveUs = 650_000;
+    internal const long VanishAtUs = 1_600_000, VanishUs = 300_000;
+    // Slow motion on the stage's last kill and on the Foreman's death: hold two frames, run at
+    // 0.3x, then catch up smoothly. Presentation only; it always rejoins the simulation clock.
+    internal const long SlowFreezeUs = 33_333, SlowUs = 320_000, SlowCatchUpUs = 300_000;
+    internal const float SlowRate = .3f;
 
     private readonly struct Stop
     {
@@ -87,7 +99,30 @@ internal sealed class ExpeditionImpactFeel
         { At = at; Life = life; Slot = slot; Color = color; Peak = peak; White = white; }
     }
 
+    /// <summary>
+    /// A killed enemy's exit, sampled analytically from the presentation clock. The body pivots
+    /// about its own centre (Center above the feet); Up and Along are its half extents along the
+    /// body's up axis and along the turning direction, so a turned body still rests on the floor.
+    /// </summary>
+    private readonly struct Death
+    {
+        internal readonly long At, Hold;
+        internal readonly int Slot;
+        internal readonly DeathStyle Style;
+        internal readonly Vector3 Direction, Axis;
+        internal readonly float Center, Up, Along, Peak, Reach, Spin;
+        internal Death(long at, long hold, int slot, DeathStyle style, Vector3 direction, Vector3 axis,
+            float center, float up, float along, float peak, float reach, float spin)
+        {
+            At = at; Hold = hold; Slot = slot; Style = style; Direction = direction; Axis = axis;
+            Center = center; Up = up; Along = along; Peak = peak; Reach = reach; Spin = spin;
+        }
+        internal float Rest(float angle) => Up * Math.Abs(Mathf.Cos(angle)) + Along * Math.Abs(Mathf.Sin(angle));
+    }
+
     private readonly ImpactPool _sparks, _puffs, _rings;
+    private readonly List<Death> _deaths = new();
+    private readonly List<long> _slowMotion = new();
     private readonly List<Stop> _stops = new();
     private readonly List<Kick> _kicks = new();
     private readonly List<Flash> _flashes = new();
@@ -121,7 +156,7 @@ internal sealed class ExpeditionImpactFeel
     internal void Reset()
     {
         _sparks.Clear(false); _puffs.Clear(false); _rings.Clear(false);
-        _stops.Clear(); _kicks.Clear(); _flashes.Clear(); _shakes.Clear();
+        _stops.Clear(); _kicks.Clear(); _flashes.Clear(); _shakes.Clear(); _deaths.Clear(); _slowMotion.Clear();
         _registered.Clear(); _spawned.Clear(); _stopFor.Clear(); _recentStops.Clear();
         foreach (var pair in _overlays) SetOverlay(pair.Value, null);
         _overlays.Clear();
@@ -134,6 +169,7 @@ internal sealed class ExpeditionImpactFeel
         _stops.RemoveAll(s => s.A >= 3 || s.B >= 3);
         _kicks.RemoveAll(k => k.Slot >= 3);
         _flashes.RemoveAll(f => f.Slot >= 3);
+        _deaths.RemoveAll(d => d.Slot >= 3);
         _shakes.Clear();
     }
 
@@ -205,8 +241,9 @@ internal sealed class ExpeditionImpactFeel
 
     /// <param name="mass">How much the body yields: 1 for small enemies, low for the armoured Foreman,
     /// about a third for allies, whose own hurt clips carry the reaction.</param>
+    /// <param name="kind">Enemy kind of the target; it shapes how a killed body turns and lands.</param>
     internal void Spawn(ExpeditionEvent entry, ImpactProfile profile, Vector3 contact, Vector3 source, Vector3 targetFeet,
-        int target, float targetHeight, float mass = 1f)
+        int target, float targetHeight, float mass = 1f, string kind = "")
     {
         if (!_spawned.Add(entry.Id)) return;
         long at = CombatPresentationCoordinator.EventUs(entry);
@@ -250,6 +287,14 @@ internal sealed class ExpeditionImpactFeel
                 Halo(entry.Id, at, contact, .55f, .95f, .22f, new Color(.95f, .76f, .34f, .9f), party);
                 _kicks.Add(new Kick(at, hold, 160_000, target, away, .06f * give, jolt * .6f, .10f * lean * motion, .05f * squash));
                 _flashes.Add(new Flash(at, 55_000, target, new Color(.98f, .82f, .46f)));
+                break;
+            case ImpactProfile.Fall when enemy:
+                Core(entry.Id, at, contact, .52f, .12f, new Color(1, .86f, .58f), party);
+                Fan(entry.Id, at, contact, away, side, 10, 4.6f * motion, .32f, new Color(1, .72f, .36f), party, seed, spread: 1.3f);
+                // The body trembles through the stop; the death motion then owns it (no permanent push).
+                _kicks.Add(new Kick(at, hold, 1, target, away, 0, jolt * 1.15f));
+                _flashes.Add(new Flash(at, 110_000, target, new Color(1, .90f, .74f), white: true));
+                Die(entry, at, hold, target, away, targetFeet, targetHeight, kind, motion, seed);
                 break;
             case ImpactProfile.Fall:
                 Core(entry.Id, at, contact, .48f, .11f, new Color(1, .86f, .58f), party);
@@ -307,17 +352,20 @@ internal sealed class ExpeditionImpactFeel
         }
     }
 
-    internal void Update(long nowUs, Basis camera)
+    /// <param name="visibleUs">Real presentation time of this frame (the sync record); defaults to nowUs.</param>
+    internal void Update(long nowUs, Basis camera, long? visibleUs = null)
     {
+        long shown = visibleUs ?? nowUs;
+        _slowMotion.RemoveAll(at => nowUs - at > SlowFreezeUs + SlowUs + SlowCatchUpUs + 1_000_000);
         var right = new Vector3(camera.X.X, 0, camera.X.Z);
         if (right.LengthSquared() > 1e-6f) _screenRight = right.Normalized();
         _stops.RemoveAll(s => nowUs - s.At >= s.Duration + CatchUpUs);
         _kicks.RemoveAll(k => !k.Stay && nowUs - k.At >= k.Hold + k.Life);
         _flashes.RemoveAll(f => nowUs - f.At >= f.Life);
         _shakes.RemoveAll(s => nowUs - s.At >= 260_000);
-        _sparks.Update(nowUs, camera, _sync);
-        _puffs.Update(nowUs, camera, _sync);
-        _rings.Update(nowUs, camera, _sync);
+        _sparks.Update(nowUs, camera, _sync, shown);
+        _puffs.Update(nowUs, camera, _sync, shown);
+        _rings.Update(nowUs, camera, _sync, shown);
         if (_sync.Count > 256)
         {
             var stale = new List<int>();
@@ -379,10 +427,209 @@ internal sealed class ExpeditionImpactFeel
                 if (Math.Abs(s) > Math.Abs(squash)) squash = s;
             }
         }
+        if (DeathPose(slot, nowUs) is { } death) return (Recoil(slot, nowUs) + death.Offset, death.Basis, Vector3.One);
         var basis = lean > 0 && axis.LengthSquared() > 1e-6f ? new Basis(axis.Normalized(), lean) : Basis.Identity;
         float y = 1 - squash, xz = 1 / Mathf.Sqrt(y);
         return (Recoil(slot, nowUs), basis, new Vector3(xz, y, xz));
     }
+
+    /// <summary>Registers how a killed enemy leaves, plus the dust of its landing and of its vanish.</summary>
+    private void Die(ExpeditionEvent entry, long at, long hold, int slot, Vector3 away, Vector3 feet, float height,
+        string kind, float motion, uint seed)
+    {
+        var style = entry.Spatial?.Action?.Profile switch
+        {
+            ExpeditionActionProfile.Guard => DeathStyle.Launch,
+            ExpeditionActionProfile.Alchemist => DeathStyle.Dissolve,
+            _ => DeathStyle.Topple
+        };
+        var (center, up, along, side) = Shape(kind, height);
+        var lateral = Vector3.Up.Cross(away).Normalized();
+        // A shot rat rolls onto its side; everything else turns backwards, away from the blow.
+        bool roll = style == DeathStyle.Topple && kind == "rat";
+        float extent = roll ? side : along, peak = 0, reach = 0, spin = 0;
+        if (style == DeathStyle.Launch)
+        {
+            // Peak near one body height (the armoured Foreman barely leaves the floor).
+            peak = (kind switch { "rat" => .9f * height, "foreman" => .32f * height, _ => Math.Min(.5f * height, 1.1f) }) * motion;
+            reach = (kind switch { "rat" => .95f, "foreman" => .5f, _ => .8f }) * motion;
+            spin = kind switch { "rat" or "sentry" => Mathf.Pi, "drone" => Mathf.Tau, _ => 1.5f * Mathf.Pi };
+        }
+        else if (style == DeathStyle.Topple)
+        {
+            reach = (.1f + Math.Max(0, center - extent) * .6f) * motion;
+            spin = Mathf.Pi / 2;
+        }
+        _deaths.RemoveAll(d => d.Slot == slot);
+        _deaths.Add(new Death(at, hold, slot, style, away, roll ? away : lateral, center, up, extent, peak, reach, spin));
+
+        long start = at + hold;
+        var rest = feet + away * reach * (style == DeathStyle.Launch ? 1.12f : 1f);
+        var dust = new Color(.80f, .70f, .55f, .55f);
+        var jade = new Color(.55f, .95f, .50f);
+        switch (style)
+        {
+            case DeathStyle.Launch:
+                long land = start + 2 * LaunchPeakUs;
+                Shockwave(entry.Id, land, rest + Vector3.Up * .04f, 1.6f, .45f, dust, false);
+                Dust(entry.Id, land, rest, 7, 1.7f * motion, .62f, false, seed ^ 0x5bd1e995u);
+                Dust(entry.Id, land + LaunchBounceUs, rest, 4, .9f * motion, .45f, false, seed ^ 0x27d4eb2fu);
+                break;
+            case DeathStyle.Topple:
+                Shockwave(entry.Id, start + ToppleUs, rest + Vector3.Up * .04f, 1.3f, .40f, dust, false);
+                Dust(entry.Id, start + ToppleUs, rest, 5, 1.2f * motion, .55f, false, seed ^ 0x5bd1e995u);
+                break;
+            default:
+                Rise(entry.Id, start, feet, 9, height * .8f, jade, false, seed);
+                Climb(entry.Id, start, feet, height * .45f, .65f, new Color(.50f, .92f, .46f, .8f), false);
+                break;
+        }
+        // Vanish: a last puff where the body lies (jade motes for the dissolved puddle).
+        if (style == DeathStyle.Dissolve) Rise(entry.Id, at + VanishAtUs, feet, 5, .6f, jade, false, seed ^ 0x9e3779b9u);
+        else Dust(entry.Id, at + VanishAtUs, rest, 5, .9f * motion, .45f, false, seed ^ 0x9e3779b9u);
+    }
+
+    /// <summary>Centre height above the feet and half extents (up, along the turn, sideways) per enemy kind.</summary>
+    private static (float Center, float Up, float Along, float Side) Shape(string kind, float height) => kind switch
+    {
+        "rat" => (.44f, .44f, .62f, .30f),
+        "foreman" => (1.44f, 1.44f, .62f, .70f),
+        "drone" => (1.77f, .45f, .40f, .45f),
+        "sentry" => (.80f, .80f, .55f, .55f),
+        _ => (height * .5f, height * .5f, .32f, .30f)
+    };
+
+    /// <summary>Death motion of a slot after its killing stop, or null while alive or still in the stop.</summary>
+    private (Vector3 Offset, Basis Basis)? DeathPose(int slot, long nowUs)
+    {
+        int index = _deaths.FindLastIndex(d => d.Slot == slot);
+        if (index < 0) return null;
+        var d = _deaths[index];
+        if (nowUs < d.At + d.Hold) return null;
+        float p = (nowUs - d.At - d.Hold) / 1e6f;
+        float v = Math.Clamp((nowUs - d.At - VanishAtUs) / (float)VanishUs, 0, 1), keep = Math.Max(.001f, 1 - v * v);
+        if (d.Style == DeathStyle.Dissolve)
+        {
+            // Melts into a green puddle about the feet, then the puddle shrinks away.
+            float melt = EaseOut(Math.Min(1, p / (DissolveUs / 1e6f)));
+            float sy = (1 - .82f * melt) * keep, sxz = (1 + .35f * melt) * keep;
+            return (Vector3.Zero, Basis.FromScale(new Vector3(sxz, Math.Max(.001f, sy), sxz)));
+        }
+        float angle, x, y = 0, squash = 0, center;
+        if (d.Style == DeathStyle.Launch)
+        {
+            // Ballistic arc (peak at LaunchPeakUs) with a steady spin, one small hop, then rest.
+            float tp = LaunchPeakUs / 1e6f, t1 = 2 * tp, tb = LaunchBounceUs / 1e6f;
+            if (p < t1)
+            {
+                float s = p / t1, u = (p - tp) / tp;
+                y = d.Peak * (1 - u * u);
+                x = d.Reach * s;
+                angle = d.Spin * s;
+                center = Mathf.Lerp(d.Center, d.Rest(d.Spin), Smooth(s));
+            }
+            else
+            {
+                float q = p - t1, half = tb / 2, u = (q - half) / half;
+                if (q < tb) y = d.Peak * .16f * (1 - u * u);
+                x = d.Reach * (1 + .12f * Math.Min(1, q / tb));
+                angle = d.Spin;
+                center = d.Rest(d.Spin);
+                squash = .26f * Mathf.Exp(-q / .045f) + (q >= tb ? .10f * Mathf.Exp(-(q - tb) / .04f) : 0);
+            }
+        }
+        else
+        {
+            // Falls with gravity (quadratic), rebounds a few degrees on contact.
+            float tt = ToppleUs / 1e6f, k = Math.Min(1, p / tt);
+            angle = d.Spin * k * k;
+            if (p >= tt)
+            {
+                float q = p - tt;
+                angle -= .16f * Mathf.Sin(Math.Min(1, q / .18f) * Mathf.Pi) * Mathf.Exp(-q / .12f);
+                squash = .12f * Mathf.Exp(-q / .04f);
+            }
+            x = d.Reach * Smooth(k);
+            center = Mathf.Lerp(d.Center, d.Rest(d.Spin), k * k);
+        }
+        float sy2 = 1 - squash, sxz2 = 1 / Mathf.Sqrt(sy2);
+        var basis = Basis.FromScale(new Vector3(sxz2, sy2, sxz2) * keep) * new Basis(d.Axis, angle);
+        // The squash and the vanish shrink about the centre, so the centre drops with them to stay on the floor.
+        var target = d.Direction * x + Vector3.Up * (center * sy2 * keep + y);
+        return (target - basis * (Vector3.Up * d.Center), basis);
+    }
+
+    /// <summary>Authoritative health wins: a living slot never keeps a death motion.</summary>
+    internal void ClearDeath(int slot) => _deaths.RemoveAll(d => d.Slot == slot);
+
+    /// <summary>The killed body has finished vanishing.</summary>
+    internal bool Vanished(int slot, long nowUs)
+    {
+        int index = _deaths.FindLastIndex(d => d.Slot == slot);
+        return index >= 0 && nowUs >= _deaths[index].At + VanishAtUs + VanishUs;
+    }
+
+    internal DeathStyle? DeathStyleOf(int slot)
+    {
+        int index = _deaths.FindLastIndex(d => d.Slot == slot);
+        return index < 0 ? null : _deaths[index].Style;
+    }
+
+    /// <summary>Space a dying body may sweep (thrown back and up), so framing never crops it.</summary>
+    internal Vector3 FramingReach(int slot, long nowUs)
+    {
+        int index = _deaths.FindLastIndex(d => d.Slot == slot);
+        if (index < 0 || Vanished(slot, nowUs)) return Vector3.Zero;
+        var d = _deaths[index];
+        return d.Direction * d.Reach * 1.12f + Vector3.Up * d.Peak;
+    }
+
+    /// <summary>
+    /// A dead enemy without a confirmed killing blow in view (restored or summarized history)
+    /// is treated as long gone, rather than standing up again.
+    /// </summary>
+    internal void EnsureDeath(int slot, long nowUs)
+    {
+        if (_deaths.Exists(d => d.Slot == slot)) return;
+        _deaths.Add(new Death(nowUs - VanishAtUs - VanishUs, 0, slot, DeathStyle.Topple, Vector3.Right, Vector3.Back,
+            .5f, .5f, .3f, 0, 0, Mathf.Pi / 2));
+    }
+
+    /// <summary>Slow motion from a kill; several kills overlap by their largest lag.</summary>
+    internal void RegisterSlowMotion(long atUs)
+    {
+        if (!_slowMotion.Contains(atUs)) _slowMotion.Add(atUs);
+    }
+
+    internal int SlowMotionCount => _slowMotion.Count;
+
+    /// <summary>
+    /// Stage presentation clock under slow motion: monotonic, never ahead of the input, and equal
+    /// to it again <see cref="SlowFreezeUs"/> + <see cref="SlowUs"/> + <see cref="SlowCatchUpUs"/> after the kill.
+    /// </summary>
+    internal long Warp(long us)
+    {
+        long lag = 0;
+        foreach (var at in _slowMotion) lag = Math.Max(lag, SlowLag(us - at));
+        return us - lag;
+    }
+
+    internal static long SlowLag(long dt)
+    {
+        if (dt <= 0) return 0;
+        if (dt < SlowFreezeUs) return dt;
+        long slow = dt - SlowFreezeUs;
+        if (slow < SlowUs) return SlowFreezeUs + (long)Math.Round(slow * (1 - SlowRate));
+        long catchUp = slow - SlowUs;
+        if (catchUp >= SlowCatchUpUs) return 0;
+        // Cubic Hermite: starts at the slow-motion lag with its slope, ends at zero with zero slope.
+        double s = catchUp / (double)SlowCatchUpUs, lag = SlowFreezeUs + SlowUs * (1 - SlowRate);
+        double h00 = 2 * s * s * s - 3 * s * s + 1, h10 = s * s * s - 2 * s * s + s;
+        return (long)Math.Round(h00 * lag + h10 * SlowCatchUpUs * (1 - SlowRate));
+    }
+
+    private static float Smooth(float v) { v = Math.Clamp(v, 0, 1); return v * v * (3 - 2 * v); }
+    private static float EaseOut(float p) => 1 - (1 - p) * (1 - p) * (1 - p);
 
     internal Vector3 Shake(long nowUs, Basis camera, bool compact)
     {
@@ -417,6 +664,15 @@ internal sealed class ExpeditionImpactFeel
                 : peak * (1 - dt / (float)flash.Life);
             var color = white && !ImpactFeelOptions.ReduceFlashes ? Colors.White : flash.Color;
             tint = new Color(color.R, color.G, color.B, strength);
+        }
+        int dying = _deaths.FindLastIndex(d => d.Slot == slot);
+        if (dying >= 0 && _deaths[dying] is { Style: DeathStyle.Dissolve } melt && nowUs >= melt.At + melt.Hold &&
+            nowUs < melt.At + VanishAtUs + VanishUs)
+        {
+            // The potion's victim glows jade while it dissolves (dim under reduced flashes).
+            float ramp = Math.Min(1, (nowUs - melt.At - melt.Hold) / (float)DissolveUs);
+            float green = ImpactFeelOptions.ReduceFlashes ? .2f : .3f + .5f * ramp;
+            if (tint is not { } current || current.A < green) tint = new Color(.45f, .95f, .40f, green);
         }
         return tint;
     }
@@ -597,7 +853,7 @@ internal sealed class ImpactPool
         Drawn = 0;
     }
 
-    internal void Update(long nowUs, Basis camera, Dictionary<int, (long At, long FirstVisible)> sync)
+    internal void Update(long nowUs, Basis camera, Dictionary<int, (long At, long FirstVisible)> sync, long shownUs)
     {
         int drawn = 0;
         for (int i = _live.Count - 1; i >= 0; i--)
@@ -615,7 +871,7 @@ internal sealed class ImpactPool
             _mesh.SetInstanceTransform(drawn, transform);
             _mesh.SetInstanceColor(drawn, color);
             drawn++;
-            if (sync.TryGetValue(e.Id, out var s) && s.FirstVisible < 0) sync[e.Id] = (s.At, nowUs);
+            if (sync.TryGetValue(e.Id, out var s) && s.FirstVisible < 0) sync[e.Id] = (s.At, shownUs);
         }
         foreach (var (transform, color) in _transient)
         {

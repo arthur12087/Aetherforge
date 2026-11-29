@@ -19,6 +19,7 @@ public partial class ExpeditionSpatialPresentationCheck
 
     private void MeasureImpact(PresentationBatch frame)
     {
+        RecordRoute(frame);
         var feel = Stage.Feel;
         _liveElements.Add(feel.LiveElements);
         _drawnElements.Add(feel.DrawnElements);
@@ -31,6 +32,8 @@ public partial class ExpeditionSpatialPresentationCheck
         foreach (var e in frame.Feedback)
         {
             if (e.Kind != "ActionResolved" || e.Spatial is not { EffectiveAmount: > 0 } data) continue;
+            // Under slow motion the stage clock lags: a later blow is drawn once that clock reaches it.
+            if (data.AtUs > Stage.StageUs) { _deferredSync++; continue; }
             _syncChecked++;
             // VFX must be drawn in the very batch that confirms the authoritative impact.
             if (!feel.Sync.TryGetValue(e.Id, out var sync) || sync.FirstVisible != frame.VisualUs) { _syncMissed++; continue; }

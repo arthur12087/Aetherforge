@@ -34,7 +34,12 @@ public partial class ExpeditionStage
     private float _framedExtent;
     private readonly ExpeditionActor?[] _posed = new ExpeditionActor?[8];
     private readonly int[] _posedSlots = new int[8];
+    private readonly bool[] _posedAlive = new bool[8];
     private int _posedCount;
+    /// <summary>How long a terminal result keeps the stage clock running on the continuation clock.</summary>
+    internal const long SettleTailUs = 2_200_000;
+    /// <summary>Stage presentation clock of the last frame (after the terminal settle and slow motion).</summary>
+    internal long StageUs { get; private set; }
     internal double SpatialCameraMs { get; private set; }
     internal double SpatialFeelMs { get; private set; }
     internal ExpeditionImpactFeel Feel => _feel;
@@ -45,6 +50,7 @@ public partial class ExpeditionStage
     internal int AllyEffects => _feel?.PartyElements ?? 0;
     internal ulong EnemyIdentity(int slot) => Actor(slot)?.GetInstanceId() ?? 0;
     internal Vector3 PresentedPosition(int slot) => Actor(slot)?.Position ?? default;
+    internal bool ActorVisible(int slot) => Actor(slot)?.Visible ?? false;
 
     /// <summary>Projected body height in stage pixels (feet to head anchor), or 0 when hidden.</summary>
     internal float ProjectedHeight(int slot)
@@ -106,8 +112,9 @@ public partial class ExpeditionStage
                 var actor = new ExpeditionActor { Name = "SpatialEnemy_" + i };
                 _world.AddChild(actor);
                 actor.Build(_geometry, enemy.Kind, i + 3);
-                // Enemy flashes come from the impact feel (per instance, white peak).
+                // Enemy flashes and deaths come from the impact feel (per instance, white peak).
                 actor.ExternalFlash = true;
+                actor.ExternalDeath = true;
                 _enemies.Add(actor);
             }
         }
@@ -118,8 +125,10 @@ public partial class ExpeditionStage
                 impact.Action?.Profile != ExpeditionActionProfile.Infusion)
                 Actor(entry.Target)?.OnSpatialImpact(impact);
         }
+        RegisterSlowMotion(batch);
         // Hit-stops must exist before the poses of their impact frame are sampled.
         _feel.RegisterStops(batch.Feedback);
+        long now = StageUs = _feel.Warp(StageClock(batch));
         _posedCount = 0;
         foreach (var pose in spatial.Actors)
         {
@@ -127,25 +136,36 @@ public partial class ExpeditionStage
             if (actor == null) continue;
             bool ally = pose.Slot < 3;
             bool alive = ally ? view.Members[pose.Slot].Health > 0 : view.SpatialEnemies[pose.Slot - 3].Health > 0;
-            actor.PoseSpatial(pose, Point(pose.Position), _feel.LocalUs(pose.Slot, batch.VisualUs), alive,
+            if (!ally && alive) _feel.ClearDeath(pose.Slot);
+            actor.PoseSpatial(pose, Point(pose.Position), _feel.LocalUs(pose.Slot, now), alive,
                 pose.Slot == 0 && spatial.SimulationUs < spatial.Shield.ExpiresAtUs ? spatial.Shield.ActivatedAtUs : -1,
                 batch.Reset || composition && !ally);
             actor.Visible = ally || view.Phase != ExpeditionPhase.March;
-            if (_posedCount < _posed.Length) { _posed[_posedCount] = actor; _posedSlots[_posedCount++] = pose.Slot; }
+            if (_posedCount < _posed.Length)
+            {
+                _posed[_posedCount] = actor; _posedAlive[_posedCount] = alive; _posedSlots[_posedCount++] = pose.Slot;
+            }
             if (pose.Action is { Profile: ExpeditionActionProfile.ForemanHeavy } heavy && !pose.ActionSettled &&
-                batch.VisualUs < heavy.ImpactAtUs && actor.Visible)
-                _feel.Telegraph(batch.VisualUs, heavy.StartedAtUs, heavy.ImpactAtUs, actor.Position, actor.Muzzle,
+                now < heavy.ImpactAtUs && actor.Visible)
+                _feel.Telegraph(now, heavy.StartedAtUs, heavy.ImpactAtUs, actor.Position, actor.Muzzle,
                     Actor(heavy.Target) is { } marked ? marked.Position : null);
         }
 
         foreach (var entry in batch.Feedback) PresentSpatialEvent(entry);
-        UpdateEffects(batch.VisualUs / 1e6);
+        // A killed enemy lies for a moment and then vanishes; without a visible killing blow it is already gone.
+        for (int i = 0; i < _posedCount; i++)
+        {
+            if (_posedSlots[i] < 3 || _posedAlive[i]) continue;
+            _feel.EnsureDeath(_posedSlots[i], now);
+            if (_feel.Vanished(_posedSlots[i], now)) _posed[i]!.Visible = false;
+        }
+        UpdateEffects(now / 1e6);
         long start = Stopwatch.GetTimestamp();
-        FrameSpatial(batch.VisualUs);
+        FrameSpatial(now);
         SpatialCameraMs = Stopwatch.GetElapsedTime(start).TotalMilliseconds;
         start = Stopwatch.GetTimestamp();
-        _feel.Update(batch.VisualUs, _camera.GlobalBasis);
-        for (int i = 0; i < _posedCount; i++) _feel.ApplyFlash(_posedSlots[i], _posed[i]!, batch.VisualUs);
+        _feel.Update(now, _camera.GlobalBasis, batch.VisualUs);
+        for (int i = 0; i < _posedCount; i++) _feel.ApplyFlash(_posedSlots[i], _posed[i]!, now);
         // The expedition shows only three allies, so they keep the High LOD0 body even when
         // the compact 976×180 camera projects them small (below the trial's 80 px switch).
         _vitals.RefreshSpatial(batch);
@@ -155,12 +175,41 @@ public partial class ExpeditionStage
         for (int i = 0; i < _posedCount; i++)
         {
             var actor = _posed[i]!;
-            var (offset, lean, scale) = _feel.Body(_posedSlots[i], batch.VisualUs);
+            var (offset, lean, scale) = _feel.Body(_posedSlots[i], now);
             actor.Transform = new Transform3D(lean * Basis.FromEuler(actor.Rotation) * Basis.FromScale(scale),
                 actor.Position + offset);
         }
-        _camera.Position += _feel.Shake(batch.VisualUs, _camera.Basis, CompactStage);
+        _camera.Position += _feel.Shake(now, _camera.Basis, CompactStage);
         SpatialFeelMs = Stopwatch.GetElapsedTime(start).TotalMilliseconds;
+    }
+
+    /// <summary>
+    /// A terminal result freezes the simulation and the coordinator's visual tail stops at 0.7 s.
+    /// The continuation clock (pause-safe and restored with the checkpoint) keeps the stage running a
+    /// little longer, so a final death finishes its flight instead of freezing in mid-air.
+    /// </summary>
+    internal static long StageClock(PresentationBatch batch)
+    {
+        var spatial = batch.View.Spatial!;
+        if (spatial.TerminalResult == null) return batch.VisualUs;
+        return Math.Max(batch.VisualUs, spatial.SimulationUs + Math.Min(spatial.ContinuationUs, SettleTailUs));
+    }
+
+    /// <summary>Slow motion only on the stage's last kill and on the Foreman's death.</summary>
+    private void RegisterSlowMotion(PresentationBatch batch)
+    {
+        var enemies = batch.View.SpatialEnemies;
+        bool cleared = enemies.Count > 0;
+        foreach (var enemy in enemies) cleared &= enemy.Health <= 0;
+        long last = long.MinValue;
+        foreach (var entry in batch.Feedback)
+        {
+            if (entry.Kind != "ActionResolved" || entry.Spatial is not { IsLethal: true } kill || entry.Target < 3 ||
+                entry.Target - 3 >= enemies.Count) continue;
+            if (enemies[entry.Target - 3].Kind == "foreman") _feel.RegisterSlowMotion(kill.AtUs);
+            last = Math.Max(last, kill.AtUs);
+        }
+        if (cleared && last != long.MinValue) _feel.RegisterSlowMotion(last);
     }
 
     private void PresentSpatialEvent(ExpeditionEvent entry)
@@ -196,7 +245,7 @@ public partial class ExpeditionStage
         }
         if (data.EffectiveAmount > 0 || data.ContactPosition != null)
             _feel.Spawn(entry, ExpeditionImpactFeel.Classify(entry), contact, origin, Point(targetPosition),
-                entry.Target, target.Height, entry.Target < 3 ? .35f : target.Kind == "foreman" ? .15f : 1f);
+                entry.Target, target.Height, entry.Target < 3 ? .35f : target.Kind == "foreman" ? .15f : 1f, target.Kind);
     }
 
     private void FrameSpatial(long visualUs)
@@ -207,17 +256,20 @@ public partial class ExpeditionStage
         var basis = _camera.Basis;
         float left = float.PositiveInfinity, right = float.NegativeInfinity;
         float bottom = float.PositiveInfinity, top = float.NegativeInfinity;
-        void Include(ExpeditionActor actor)
+        void Include(ExpeditionActor actor, Vector3 reach = default)
         {
             if (!actor.Visible) return;
             float u = basis.X.Dot(actor.Position), v = basis.Y.Dot(actor.Position);
-            left = Math.Min(left, u - 1);
-            right = Math.Max(right, u + 1);
+            // A dying body is framed over the whole arc it will sweep, so the camera never chases it.
+            float ru = basis.X.Dot(reach), rv = basis.Y.Dot(reach);
+            left = Math.Min(left, u + Math.Min(0, ru) - 1);
+            right = Math.Max(right, u + Math.Max(0, ru) + 1);
             bottom = Math.Min(bottom, v - (compact ? .45f : .7f));
-            top = Math.Max(top, Math.Max(v + actor.Height * .85f, basis.Y.Dot(actor.HeadPoint)) + (compact ? .55f : .7f));
+            top = Math.Max(top, Math.Max(v + actor.Height * .85f, basis.Y.Dot(actor.HeadPoint)) + Math.Max(0, rv) +
+                (compact ? .55f : .7f));
         }
         foreach (var actor in _party) Include(actor);
-        foreach (var actor in _enemies) Include(actor);
+        for (int i = 0; i < _enemies.Count; i++) Include(_enemies[i], _feel.FramingReach(i + 3, visualUs));
         float aspect = Math.Max(.6f, _viewport.Size.X / (float)Math.Max(2, _viewport.Size.Y));
         float fit = Math.Max((right - left) / aspect, top - bottom);
         float extent = Math.Max(compact ? 3.6f : 4.6f, fit * (compact ? 1.08f : 1.17f));

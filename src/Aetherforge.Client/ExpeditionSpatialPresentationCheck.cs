@@ -56,6 +56,7 @@ public partial class ExpeditionSpatialPresentationCheck : Node
                 CheckNaturalEntrada();
             }
             await CheckImpactFeel();
+            CheckDeathFeel();
             Require(_differences.Count == 0, string.Join(" | ", _differences.Take(4)));
             _verified.Add("29-D and 30-B visible throughout all 20 active samples");
             await CheckPoseContinuity();
@@ -78,7 +79,7 @@ public partial class ExpeditionSpatialPresentationCheck : Node
             restoreMs = _restoreMs, poseContinuity = _continuity,
             all = Metrics(_frames), navigation = Metrics(_frames.Where(f => f.Phase == "March")),
             combat = Metrics(_frames.Where(f => f.Phase == "Combat")),
-            impact = ImpactReport(), frames = _frames, trace = _trace
+            impact = ImpactReport(), death = _deathChecks, routeIdentity = _routeIdentity, frames = _frames, trace = _trace
         };
         File.WriteAllText(Path.Combine(_directory, "presentation.json"),
             JsonSerializer.Serialize(result, new JsonSerializerOptions { WriteIndented = true }));
@@ -89,6 +90,7 @@ public partial class ExpeditionSpatialPresentationCheck : Node
     private async Task CheckRoute()
     {
         var first = Step(0, "start");
+        var experience = Sim.Party.Select(m => m.Progression.TotalExperience).ToArray();
         ulong attempt = (ulong)first.View.AttemptId;
         var encounters = new HashSet<long>();
         var stageNames = new List<string>();
@@ -140,6 +142,7 @@ public partial class ExpeditionSpatialPresentationCheck : Node
 
         Check(encounters.Count == 5 && Sim.Victories == 5 && Sim.Phase == ExpeditionPhase.Complete,
             "Actual UI route passes five generations: " + string.Join(", ", stageNames));
+        CheckRouteIdentity(experience);
         Check(maxImpacts >= 2 && capturedPause, "Multiple authoritative impacts in one advance");
         Check(capturedHeal, "Natural healing in the route");
         var terminal = Sim.ReadView();
@@ -151,14 +154,18 @@ public partial class ExpeditionSpatialPresentationCheck : Node
         await Capture("victory-result");
         var resultCheckpoint = _view.Presentation.Capture();
         var tail = Step(.7, "visual-tail");
+        long settled = Stage.StageUs;
         Sim.Paused = true;
         var pausedTail = Step(2, "terminal-pause");
+        Require(Stage.StageUs == settled && settled >= tail.VisualUs, "Terminal settle clock is frozen by pause");
         Require(tail.VisualUs == terminal.Spatial!.SimulationUs + 700_000 && pausedTail.VisualUs == tail.VisualUs &&
             pausedTail.View.Spatial!.ContinuationUs == 700_000, "Visual tail and pause of continuation");
         Restore(resultCheckpoint);
         var tick = Step(3.999999, "continuation-last-microsecond");
         Require(tick.View.Spatial!.ContinuationUs == 3_999_999 && (ulong)tick.View.AttemptId == attempt &&
             Sim.Rewards.Receipts.Count == 5, "Continuation before 4 seconds does not credit or restart");
+        Check(Stage.StageUs == tick.View.Spatial.SimulationUs + ExpeditionStage.SettleTailUs && tick.VisualUs < Stage.StageUs,
+            "After the 0.7 s visual tail the stage keeps settling on the continuation clock (final death finishes, 2.2 s)");
         var next = Step(.000001, "continuation-boundary");
         Check((ulong)next.View.AttemptId > attempt && next.Reset && next.Confirmed.Any(e => e.Kind == "AttemptStarted") &&
             next.Cursor < cursor && Sim.Rewards.Receipts.Count == 5, "New attempt at 4 seconds reuses sequence without losing reward state");

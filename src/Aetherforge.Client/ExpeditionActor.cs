@@ -30,6 +30,8 @@ public partial class ExpeditionActor : Node3D
     private bool _enemy, _flashing;
     /// <summary>Spatial enemies flash through ExpeditionImpactFeel instead of the shared hit material.</summary>
     internal bool ExternalFlash { get; set; }
+    /// <summary>Spatial enemies leave through ExpeditionImpactFeel (thrown, toppled or dissolved), not this fall.</summary>
+    internal bool ExternalDeath { get; set; }
     private double _attackAt = -100, _hurtAt = -100, _healAt = -100, _shieldAt = -100, _deathAt = -1;
     private int _seed;
     private string _hurtClip = "hurt";
@@ -575,7 +577,7 @@ public partial class ExpeditionActor : Node3D
             foreach (var mesh in _meshes) mesh.MaterialOverlay = flash ? _g.Material("hit") : null;
             _flashing = flash;
         }
-        if (!alive)
+        if (!alive && !ExternalDeath)
         {
             // The simulation stops Elapsed in terminal phases. Show the settled corpse there
             // rather than introducing an independent clock that would also break pause.
