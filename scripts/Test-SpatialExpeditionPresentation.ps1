@@ -3,7 +3,8 @@ param(
     [switch]$FixtureOnly,
     [switch]$Overview,
     [ValidatePattern('^\d+x\d+$')][string]$StageSize,
-    [string]$OutputDirectory = 'artifacts/spatial-expedition'
+    [string]$OutputDirectory = 'artifacts/spatial-expedition',
+    [string[]]$ExtraArguments = @()
 )
 
 $ErrorActionPreference = 'Stop'
@@ -18,6 +19,7 @@ $arguments += @('--', '--mode=expedition', '--spatial-expedition', '--spatial-pr
 if ($FixtureOnly) { $arguments += '--spatial-fixture=only' }
 if ($Overview) { $arguments += '--overview' }
 if ($StageSize) { $arguments += "--spatial-stage=$StageSize" }
+$arguments += $ExtraArguments
 
 $stdout = Join-Path $qa 'runtime.log'
 $stderr = Join-Path $qa 'runtime.err.log'

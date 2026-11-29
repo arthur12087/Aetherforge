@@ -60,7 +60,6 @@ public partial class ExpeditionStage : SubViewportContainer
         internal double At;
         internal float Life;
         internal string Kind = "";
-        internal bool Party;
     }
 
     public void Bind(ExpeditionSimulation simulation)
