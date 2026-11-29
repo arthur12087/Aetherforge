@@ -277,7 +277,12 @@ public partial class ExpeditionStage
                 (compact ? .55f : .7f));
         }
         foreach (var actor in _party) Include(actor);
-        for (int i = 0; i < _enemies.Count; i++) Include(_enemies[i], _feel.FramingReach(i + 3, visualUs));
+        for (int i = 0; i < _enemies.Count; i++)
+        {
+            var (landing, apex) = _feel.FramingReach(i + 3, visualUs);
+            Include(_enemies[i], landing);
+            if (apex != Vector3.Zero) Include(_enemies[i], apex);
+        }
         float aspect = Math.Max(.6f, _viewport.Size.X / (float)Math.Max(2, _viewport.Size.Y));
         float fit = Math.Max((right - left) / aspect, top - bottom);
         float extent = Math.Max(compact ? 3.6f : 4.6f, fit * (compact ? 1.08f : 1.17f));

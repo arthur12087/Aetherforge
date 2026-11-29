@@ -124,7 +124,9 @@ public partial class ExpeditionSpatialPresentationCheck
             !iso.Vanished(3, at + 1_550_000) && iso.Vanished(3, at + 1_900_000),
             "The body rests on the floor until 1.6 s after the blow, then vanishes by 1.9 s");
         Check(Enumerable.Range(0, 200).All(i => iso.Body(3, at + i * 10_000).Offset.Y >= -1f) &&
-            iso.FramingReach(3, at + 200_000).Y > .7f, "Framing reserves the whole arc of the throw");
+            iso.FramingReach(3, at + 200_000).Apex.Y > .7f &&
+            iso.FramingReach(3, at + 200_000).Landing.X >= rest.Offset.X + .6f * center,
+            "Framing reserves the whole arc of the throw and the spot where the body lands");
 
         // Shot: a short topple onto its back, with a small rebound.
         var shotEntry = Entry(shot);

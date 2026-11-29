@@ -664,13 +664,17 @@ internal sealed class ExpeditionImpactFeel
         return index < 0 ? null : _deaths[index].Style;
     }
 
-    /// <summary>Space a dying body may sweep (thrown back and up), so framing never crops it.</summary>
-    internal Vector3 FramingReach(int slot, long nowUs)
+    /// <summary>
+    /// Space a dying body sweeps, so framing never crops it: the apex of a throw and the far end of
+    /// the body where it comes to rest (its centre plus its longest half extent along the blow).
+    /// </summary>
+    internal (Vector3 Landing, Vector3 Apex) FramingReach(int slot, long nowUs)
     {
         int index = _deaths.FindLastIndex(d => d.Slot == slot);
-        if (index < 0 || Vanished(slot, nowUs)) return Vector3.Zero;
+        if (index < 0 || Vanished(slot, nowUs)) return default;
         var d = _deaths[index];
-        return d.Direction * d.Reach * 1.12f + Vector3.Up * d.Peak;
+        float rest = d.Reach * (d.Style == DeathStyle.Launch ? 1.12f : 1f) + Math.Max(d.Up, d.Along);
+        return (d.Direction * rest, d.Direction * d.Reach * .5f + Vector3.Up * (d.Peak + d.Up));
     }
 
     /// <summary>
