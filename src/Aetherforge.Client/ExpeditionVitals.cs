@@ -66,7 +66,7 @@ public partial class ExpeditionVitals : Control
         internal float Health = -1, MaxHealth = -1;
         internal bool Projected, Visible, Enemy, Boss, Inspected, Shielded, ShowStats;
         internal Vector2 Anchor, Foot;
-        internal Rect2 Head, Hit, Rect, NameRect;
+        internal Rect2 Head, Hit, Rect, NameRect, MarchSilhouette;
         internal Vector2 NameMeasure, ShortMeasure, StatsMeasure;
     }
 
@@ -183,7 +183,7 @@ public partial class ExpeditionVitals : Control
         plate.Visible = plate.Projected = false;
         var previousIdentity = plate.Identity;
         plate.Identity = 0;
-        plate.NameRect = default; plate.ShownName = ""; plate.ShowStats = false;
+        plate.NameRect = plate.MarchSilhouette = default; plate.ShownName = ""; plate.ShowStats = false;
         plate.Enemy = index >= 3;
         int enemy = index - 3;
         if (index < 3 ? index >= _party.Count : enemy >= Math.Min(_enemies.Count, _spatial?.View.SpatialEnemies.Count ?? _simulation.Enemies.Count)) return;
@@ -236,6 +236,15 @@ public partial class ExpeditionVitals : Control
             Math.Max(U(48), Project(actor.GlobalPosition).Y - plate.Anchor.Y + U(24))));
         plate.Projected = _safe.Intersects(plate.Head);
         if (!plate.Projected) return;
+        if (_spatial != null && phase == ExpeditionPhase.March && hp > 0 &&
+            actor.SpatialFraming is { } framing)
+        {
+            // Both LODs share the reviewed envelope, so the name layout does not change at a LOD switch.
+            var silhouette = new Rect2(Project(framing.Transform * framing.Bounds.GetEndpoint(0)), Vector2.Zero);
+            for (int corner = 1; corner < 8; corner++)
+                silhouette = silhouette.Expand(Project(framing.Transform * framing.Bounds.GetEndpoint(corner)));
+            plate.MarchSilhouette = silhouette;
+        }
         var mouse = GetLocalMousePosition();
         if (hp > 0 && _safe.HasPoint(mouse) && (plate.Hit.HasPoint(mouse) ||
             (wasVisible && (plate.Rect.HasPoint(mouse) || previousNameRect.HasPoint(mouse))))) _hovered = index;
@@ -310,11 +319,16 @@ public partial class ExpeditionVitals : Control
         slot.Measure = Measure(slot.Text, _strong, _numberSize);
     }
 
-    private bool Fits(Rect2 rect)
+    private bool Fits(Rect2 rect, bool avoidMarchSilhouettes = false)
     {
         if (!_safe.Encloses(rect)) return false;
         for (int i = 0; i < ActorLimit; i++)
-            if (ProtectsHead(_actors[i]) && rect.Intersects(_actors[i].Head)) return false;
+        {
+            var actor = _actors[i];
+            if (ProtectsHead(actor) && rect.Intersects(actor.Head)) return false;
+            if (avoidMarchSilhouettes && actor.MarchSilhouette.HasArea() && rect.Intersects(actor.MarchSilhouette))
+                return false;
+        }
         for (int i = 0; i < _occupiedCount; i++) if (rect.Intersects(_occupied[i])) return false;
         return true;
     }
@@ -383,6 +397,7 @@ public partial class ExpeditionVitals : Control
         bool inspected = plate.Inspected || index == _hovered;
         bool named = inspected || DetailedHud || plate.Enemy;
         if (!named) return;
+        bool avoidMarchSilhouettes = _spatial?.View.Phase == ExpeditionPhase.March;
         // Drop secondary text before dropping identification; never shrink native glyphs.
         for (int detail = 0; detail < 3; detail++)
         {
@@ -391,21 +406,27 @@ public partial class ExpeditionVitals : Control
             float nameWidth = detail <= 1 && (inspected || DetailedHud) ? plate.NameMeasure.X : plate.ShortMeasure.X;
             float width = Math.Max(nameWidth, stats ? plate.StatsMeasure.X : 0) + U(16);
             float height = Line(_strong, _nameSize) + U(6) + (stats ? Line(_body, _dataSize) + U(2) : 0);
-            // Only vertical lifts: a plate must not drift sideways onto a different actor.
+            // Prefer placements centered on the actor.
             for (int lift = 0; lift < 3; lift++)
             {
                 var rect = new Rect2(plate.Anchor.X - width / 2, plate.Rect.Position.Y - U(4) - height - lift * U(16), width, height);
-                if (!Fits(rect)) continue;
+                if (!Fits(rect, avoidMarchSilhouettes)) continue;
                 plate.NameRect = rect; plate.ShownName = text; plate.ShowStats = stats;
                 Reserve(rect); return;
             }
             // At compact height there may be no room above the heads. Keep identification
             // attached to the same actor below its feet, instead of hiding every selected name.
             var underfoot = new Rect2(plate.Anchor.X - width / 2, Math.Max(plate.Foot.Y + U(5), plate.Rect.End.Y + U(4)), width, height);
-            if (Fits(underfoot))
+            if (Fits(underfoot, avoidMarchSilhouettes))
             {
                 plate.NameRect = underfoot; plate.ShownName = text; plate.ShowStats = stats;
                 Reserve(underfoot); return;
+            }
+            if (avoidMarchSilhouettes && !stats && TrySpatialSideChannel(index, underfoot.Size, underfoot.Position.Y,
+                out var beside, avoidMarchSilhouettes: true))
+            {
+                plate.NameRect = beside; plate.ShownName = text; plate.ShowStats = stats;
+                Reserve(beside); return;
             }
         }
     }
@@ -563,7 +584,8 @@ public partial class ExpeditionVitals : Control
     private bool CompetesForAnchor(int slot, bool forNumber) => _actors[slot].Projected &&
         (!forNumber || _spatial == null || _actors[slot].Health > 0 || (_activeNumberTargets & (1 << slot)) != 0);
 
-    private bool TrySpatialSideChannel(int target, Vector2 size, float preferredY, out Rect2 channel, bool forNumber = false)
+    private bool TrySpatialSideChannel(int target, Vector2 size, float preferredY, out Rect2 channel,
+        bool forNumber = false, bool avoidMarchSilhouettes = false)
     {
         var actor = _actors[target];
         float padding = U(3), clearance = U(.02f);
@@ -572,7 +594,11 @@ public partial class ExpeditionVitals : Control
         PlaceInColumn(actor.Head.End.X + padding + clearance);
         PlaceInColumn(actor.Head.Position.X - size.X - padding - clearance);
         for (int i = 0; i < ActorLimit; i++)
+        {
             if (ProtectsHead(_actors[i])) TryAdjacentColumns(_actors[i].Head);
+            if (avoidMarchSilhouettes && _actors[i].MarchSilhouette.HasArea())
+                TryAdjacentColumns(_actors[i].MarchSilhouette);
+        }
         for (int i = 0; i < _occupiedCount; i++) TryAdjacentColumns(_occupied[i]);
 
         channel = best;
@@ -596,7 +622,11 @@ public partial class ExpeditionVitals : Control
             Consider(Math.Clamp(preferredY, minY, maxY));
             // In a fixed column, the closest free row is the preferred row or an edge of an obstacle.
             for (int i = 0; i < ActorLimit; i++)
+            {
                 if (ProtectsHead(_actors[i])) ConsiderEdges(_actors[i].Head);
+                if (avoidMarchSilhouettes && _actors[i].MarchSilhouette.HasArea())
+                    ConsiderEdges(_actors[i].MarchSilhouette);
+            }
             for (int i = 0; i < _occupiedCount; i++) ConsiderEdges(_occupied[i]);
 
             void ConsiderEdges(Rect2 obstacle)
@@ -612,7 +642,8 @@ public partial class ExpeditionVitals : Control
                 float cost = Math.Abs(y - preferredY) + gap;
                 if (cost >= bestCost) return;
                 var rect = new Rect2(x, y, size.X, size.Y);
-                if (!Fits(rect.Grow(padding)) || !OwnsSideChannel(target, rect, forNumber: forNumber)) return;
+                if (!Fits(rect.Grow(padding), avoidMarchSilhouettes) || !OwnsSideChannel(target, rect, forNumber: forNumber))
+                    return;
                 best = rect;
                 bestCost = cost;
             }

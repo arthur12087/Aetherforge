@@ -474,6 +474,9 @@ public partial class ExpeditionActor : Node3D
 
     internal void UpdateSpatialLod(Camera3D camera) => _rig?.UpdateLod(camera);
 
+    internal (Aabb Bounds, Transform3D Transform)? SpatialFraming => _rig == null
+        ? null : (_rig.FramingBounds, _rig.Root.GlobalTransform);
+
     /// <summary>Absolute sampled poses: neither wall time nor delta advances an animation.</summary>
     public void Pose(double elapsed, double distance, bool marching, bool alive, bool shielded, bool settled = false)
     {

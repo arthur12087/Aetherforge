@@ -21,6 +21,7 @@ internal sealed class TrialAllyVisual
     private readonly Material _material;
 
     internal Node3D Root { get; }
+    internal Aabb FramingBounds { get; }
     internal Marker3D Head { get; }
     internal Marker3D Aim { get; }
     internal Marker3D Muzzle { get; }
@@ -42,6 +43,7 @@ internal sealed class TrialAllyVisual
         Root = GD.Load<PackedScene>(path + ".tscn").Instantiate<Node3D>();
         if (Root.Transform != Transform3D.Identity)
             throw new InvalidOperationException($"Wrapper origin or scale changed for {AssetId}.");
+        FramingBounds = Root.GetMeta("framing_aabb").AsAabb();
         pivot.AddChild(Root);
         Head = Root.GetNode<Marker3D>("%HeadAnchor");
         Aim = Root.GetNode<Marker3D>("%AimPoint");
@@ -258,7 +260,7 @@ internal sealed class TrialAllyVisual
         TrialMap map, Camera3D camera, Vector2I viewport, bool checkWall)
     {
         float floor = float.PositiveInfinity, outside = 0, wall = float.PositiveInfinity;
-        var bounds = Root.GetMeta("framing_aabb").AsAabb();
+        var bounds = FramingBounds;
         var inverse = Root.GlobalTransform.AffineInverse();
         var view = camera.GlobalTransform.AffineInverse();
         float margin = float.PositiveInfinity, pixelsPerMetre = viewport.Y / camera.Size;

@@ -50,7 +50,11 @@ public partial class ExpeditionSpatialPresentationCheck : Node
 
             if (!_fixtureOnly) await CheckRoute();
             await CheckFeedback();
-            if (Stage.RenderSize == new Vector2I(976, 180)) CheckNaturalEntrada();
+            if (Stage.RenderSize == new Vector2I(976, 180))
+            {
+                await CheckMarchNameplates();
+                CheckNaturalEntrada();
+            }
             Require(_differences.Count == 0, string.Join(" | ", _differences.Take(4)));
             _verified.Add("29-D and 30-B visible throughout all 20 active samples");
         }
@@ -205,14 +209,7 @@ public partial class ExpeditionSpatialPresentationCheck : Node
             // while the battle decision phase remains outside this short window.
             var frame = Step(.033333, "30-window-" + f);
             if (f < 20) CheckNumberCoverage($"30-B frame {f}", feedback);
-            if (f == 9)
-            {
-                Sim.Paused = true;
-                var paused = Step(.2, "30-window-paused");
-                Require(paused.VisualUs == frame.VisualUs, "30-B pause does not age numbers");
-                CheckNumberCoverage("30-B paused", feedback);
-                Sim.Paused = false;
-            }
+            if (f == 9) CheckPausedFeedback("30-B", frame, feedback);
             if (f is 9 or 19) await Capture("30-window-" + f);
         }
         Check(Stage.Hud.SpatialNumbers().All(n => n.Id != fresh && n.Id != kill && n.Id != ally),
@@ -264,11 +261,69 @@ public partial class ExpeditionSpatialPresentationCheck : Node
         await Capture("scheduled-tie");
         for (int frame = 1; frame <= 20; frame++)
         {
-            Step(.033333, $"29-D-lethal-{frame}");
+            var sample = Step(.033333, $"29-D-lethal-{frame}");
             if (frame < 20) CheckNumberCoverage($"29-D frame {frame}", feedback);
+            if (frame == 9) CheckPausedFeedback("29-D", sample, feedback);
             if (frame is 9 or 19) await Capture($"29-D-lethal-{frame}");
         }
         Check(Stage.Hud.SpatialNumbers().All(n => n.Id != lethal), "29-D lethal −10 sampled and expired on the same 650 ms window");
+    }
+
+    private async Task CheckMarchNameplates()
+    {
+        var checkpoint = _view.Presentation.Capture();
+        var camera = (Camera3D)Field(typeof(ExpeditionStage), "_camera").GetValue(Stage)!;
+        var party = (ExpeditionActor[])Field(typeof(ExpeditionStage), "_party").GetValue(Stage)!;
+        var rigs = party.Select(actor => (TrialAllyVisual)Field(typeof(ExpeditionActor), "_rig").GetValue(actor)!).ToArray();
+        var setLod = typeof(TrialAllyVisual).GetMethod("SetLod", BindingFlags.Instance | BindingFlags.NonPublic)!;
+        var plates = (Array)Field(typeof(ExpeditionVitals), "_actors").GetValue(Stage.Hud)!;
+        // Keep the real 976×180 camera while exercising both mesh levels at the same poses.
+        bool prepared = false, marching = false;
+        for (int sample = 0; sample <= 20; sample++)
+        {
+            var frame = Step(sample == 0 ? 0 : .05, null);
+            long timeUs = frame.View.Spatial!.SimulationUs;
+            prepared |= rigs[1].Pose.Clip == "idle";
+            marching |= rigs[1].Pose.Clip == "march";
+            var healthRows = HealthRows();
+            for (int lod = 1; lod >= 0; lod--)
+            {
+                foreach (var rig in rigs) setLod.Invoke(rig, [lod]);
+                Stage.Hud.Refresh();
+                Require(healthRows.SequenceEqual(HealthRows()), "LOD changes preserve projected HP and feedback anchors");
+                var gunner = ScreenEnvelope(rigs[1]);
+                var guard = plates.GetValue(0)!;
+                var name = (string)Field(guard.GetType(), "ShownName").GetValue(guard)!;
+                var rect = (Rect2)Field(guard.GetType(), "NameRect").GetValue(guard)!;
+                var safe = new Rect2(Vector2.One * BrassUi.S(6), Stage.Hud.Size - Vector2.One * BrassUi.S(12));
+                bool identified = (name is "Guarda" or "Guarda da Caldeira") && rect.HasArea() && safe.Encloses(rect);
+                if (!identified || rect.Intersects(gunner))
+                    _differences.Add($"March at {timeUs} us, LOD{lod}: guard name '{name}', {rect}, gunner {gunner}");
+                _trace.Add(new { label = "march-nameplate", at = timeUs, lod, clip = rigs[1].Pose.Clip,
+                    triangles = timeUs == 600_000 ? rigs[1].BodyTriangles : (int?)null,
+                    name, nameRect = RectOf(rect), gunner = RectOf(gunner), identified,
+                    overlap = rect.Intersects(gunner) });
+                if (timeUs == 600_000)
+                    await Capture($"march-nameplate-lod{lod}");
+            }
+        }
+        Require(prepared && marching, "Observe Pistoleiro preparing and marching");
+        Restore(checkpoint);
+        _verified.Add("March plate preserves Guard identification and clears Pistoleiro at both LODs");
+
+        (Vector2 Anchor, Rect2 Health)[] HealthRows() => plates.Cast<object>().Take(3).Select(plate =>
+            ((Vector2)Field(plate.GetType(), "Anchor").GetValue(plate)!,
+             (Rect2)Field(plate.GetType(), "Rect").GetValue(plate)!)).ToArray();
+
+        Rect2 ScreenEnvelope(TrialAllyVisual rig)
+        {
+            var bounds = rig.Root.GetMeta("framing_aabb").AsAabb();
+            var first = camera.UnprojectPosition(rig.Root.GlobalTransform * bounds.GetEndpoint(0));
+            var envelope = new Rect2(first, Vector2.Zero);
+            for (int i = 1; i < 8; i++)
+                envelope = envelope.Expand(camera.UnprojectPosition(rig.Root.GlobalTransform * bounds.GetEndpoint(i)));
+            return envelope;
+        }
     }
 
     private void CheckNaturalEntrada()
@@ -294,7 +349,9 @@ public partial class ExpeditionSpatialPresentationCheck : Node
                     bool matches = expected.Actor == 0
                         ? entry.Kind == "heal" && entry.Amount == expected.Amount && frame.View.StageIndex == 1
                         : entry.Kind == "ActionResolved" && entry.Spatial is { IsLethal: true } hit && hit.EffectiveAmount == expected.Amount;
-                    if (matches) active.Add((entry.Id, expected.Actor, expected.Text, atUs));
+                    if (!matches) continue;
+                    active.Add((entry.Id, expected.Actor, expected.Text, atUs));
+                    CheckPausedFeedback($"Entrada {expected.Text}", frame, [(entry.Id, expected.Actor, expected.Text)]);
                 }
             }
 
@@ -314,6 +371,19 @@ public partial class ExpeditionSpatialPresentationCheck : Node
             }
         }
         Check(expired == cases.Length, "Natural Entrada at 976×180 sampled both lethal hits and the rest heal until expiration");
+    }
+
+    private void CheckPausedFeedback(string label, PresentationBatch frame, (int Id, int Actor, string Text)[] expected)
+    {
+        var checkpoint = _view.Presentation.Capture();
+        Sim.Paused = true;
+        var paused = Step(.2, label + " paused");
+        Require(paused.VisualUs == frame.VisualUs, label + " pause freezes feedback age");
+        CheckNumberCoverage(label + " paused", expected);
+        Restore(checkpoint);
+        var restored = Step(0, label + " restored");
+        Check(restored.VisualUs == frame.VisualUs && _cues.Count == 0, label + " restore preserves age without replaying audio");
+        CheckNumberCoverage(label + " restored", expected);
     }
 
     private void CheckNumberCoverage(string sample, (int Id, int Actor, string Text)[] expected)
