@@ -8,7 +8,7 @@ using System.Threading.Tasks;
 /// <summary>Local expedition instruments. This view alone advances the simulation.</summary>
 public partial class ExpeditionView : Control
 {
-    public ExpeditionSimulation Simulation { get; } = new();
+    public ExpeditionSimulation Simulation { get; private set; } = new();
     public ExpeditionStage Stage { get; private set; } = null!;
     /// <summary>Set before Ready. Uses the same three Window contents, embedded for review.</summary>
     public bool Overview { get; set; }
@@ -79,6 +79,7 @@ public partial class ExpeditionView : Control
         if (Overview) for (var i = 0; i < 3; i++) SetMenuVisible(i, true, false);
         SelectMember(0);
         RefreshState();
+        if (SpatialTest) BindSpatialPresentation();
         if (!_headless && !Overview) _launchers[0].GrabFocus();
     }
 
@@ -131,6 +132,12 @@ public partial class ExpeditionView : Control
         stageColumn.AddChild(_stageTitle);
         // Stage geometry is deliberately independent of text scale.
         Stage = new ExpeditionStage { Name = "ExpeditionStage", CustomMinimumSize = new Vector2(0, Overview ? 180 : 100), SizeFlagsVertical = SizeFlags.ExpandFill, SizeFlagsHorizontal = SizeFlags.ExpandFill };
+        if (_spatialStageSize is { } fixedSize)
+        {
+            Stage.CustomMinimumSize = fixedSize;
+            Stage.SizeFlagsVertical = SizeFlags.ShrinkCenter;
+            Stage.SizeFlagsHorizontal = SizeFlags.ShrinkCenter;
+        }
         Stage.Bind(Simulation); stageColumn.AddChild(Stage);
         _stageEvent = BrassUi.Text("Equipe em marcha", 13, BrassUi.Paper);
         _stageEvent.TextOverrunBehavior = TextServer.OverrunBehavior.TrimEllipsis;
@@ -139,6 +146,8 @@ public partial class ExpeditionView : Control
         _rewardNotice.TextOverrunBehavior=TextServer.OverrunBehavior.TrimEllipsis; _rewardNotice.Visible=false; stageColumn.AddChild(_rewardNotice);
         var footer = new HFlowContainer(); _rootFooter = footer; column.AddChild(footer);
         footer.AddChild(BrassUi.Text("Espaço: ação / pausa   ·   P: escudo   ·   R: reiniciar", 13, Overview ? BrassUi.Tobacco : BrassUi.Paper));
+        if (SpatialTest)
+            footer.AddChild(BrassUi.Text("C2 · TESTE · F5: checkpoint · F9: restaurar", 13, Overview ? BrassUi.Tobacco : BrassUi.Ether));
         footer.AddChild(new Control { SizeFlagsHorizontal = SizeFlags.ExpandFill });
         footer.AddChild(BrassUi.Text("SESSÃO LOCAL", 13, Overview ? BrassUi.Tobacco : BrassUi.Ether));
     }
@@ -374,6 +383,11 @@ public partial class ExpeditionView : Control
 
     public override void _Process(double delta)
     {
+        if (_presentation != null)
+        {
+            if (!SpatialManualClock) AdvanceSpatialFrame(delta, GetWindow().Mode == Window.ModeEnum.Minimized);
+            return;
+        }
         Simulation.Advance(delta);
         _refreshIn -= delta;
         if (_refreshIn > 0) return;
@@ -381,7 +395,7 @@ public partial class ExpeditionView : Control
         RefreshState();
     }
 
-    private bool Terminal => Simulation.Phase is ExpeditionPhase.Complete or ExpeditionPhase.Defeat or ExpeditionPhase.Retreated;
+    private bool Terminal => Simulation.IsTerminal;
 
     private void SelectMember(int index)
     {
@@ -397,7 +411,8 @@ public partial class ExpeditionView : Control
     private void ActivateShield() { Simulation.ActivateShield(); RefreshState(); }
     private void ContinueOrPause()
     {
-        if (Terminal) ResetSimulation();
+        if (SpatialTest) SpatialContinueOrPause();
+        else if (Terminal) ResetSimulation();
         else if (Simulation.ReadView().Management != ExpeditionManagement.Active)
             ExecuteRoute(RouteAction.SetPaused, !Simulation.ReadView().Paused);
     }
@@ -408,7 +423,9 @@ public partial class ExpeditionView : Control
     }
 
     private static void SetText(Label label, string text) { if (label.Text != text) label.Text = text; }
-    private void RefreshState(ExpeditionReadModel? readModel=null)
+    private void RefreshState(ExpeditionReadModel? readModel=null) => RenderState(readModel, null);
+
+    private void RenderState(ExpeditionReadModel? readModel, IReadOnlyList<ExpeditionEvent>? confirmed)
     {
         if (!_ready) return;
         var view=readModel??Simulation.ReadView();
@@ -429,6 +446,7 @@ public partial class ExpeditionView : Control
         {
             ExpeditionPhase.March => "Em marcha", ExpeditionPhase.Combat => "Em combate",
             ExpeditionPhase.Loot => "Encontro vencido · descanso", ExpeditionPhase.Complete => "Rota concluída",
+            ExpeditionPhase.FarmComplete => "Encontro concluído",
             ExpeditionPhase.Defeat => "Equipe derrotada", ExpeditionPhase.Retreated => "Recuo concluído", _ => ""
         };
         if (Simulation.Paused && !Terminal) phase += " · PAUSA";
@@ -437,9 +455,12 @@ public partial class ExpeditionView : Control
         _route.UpdateRoute(Simulation);
         SetText(_stageTitle, $"GALERIAS DA CALDEIRA   /   {Simulation.StageName.ToUpperInvariant()}   ·   {phase.ToUpperInvariant()}");
         SetText(_stageEvent, Simulation.LastEvent);
-        _pauseButtons[0].Text = Terminal ? "Reiniciar rota" : Simulation.Paused ? "Continuar" : "Pausar";
+        _pauseButtons[0].Text = view.Spatial?.Hold is ExpeditionHold.NavigationBlocked or ExpeditionHold.NavigationBudgetExceeded
+            ? "Tentar retomar navegação"
+            : Terminal && (view.Spatial == null || view.Spatial.Hold == ExpeditionHold.DefeatFloor || view.Phase == ExpeditionPhase.Retreated)
+            ? "Reiniciar rota" : Simulation.Paused || view.Spatial?.ContinuationHeld == true ? "Continuar" : "Pausar";
         foreach (var button in _retreatButtons) button.Disabled = Terminal;
-        foreach (var e in Simulation.Events)
+        foreach (var e in confirmed ?? (SpatialTest ? Array.Empty<ExpeditionEvent>() : Simulation.Events))
         {
             if (e.Id <= _lastEventId) continue;
             _lastEventId = e.Id;
@@ -517,6 +538,8 @@ public partial class ExpeditionView : Control
                 ContinueOrPause(); break;
             case Key.P: ActivateShield(); break;
             case Key.R: ResetSimulation(); break;
+            case Key.F5 when SpatialTest: _manualCheckpoint = Presentation.Capture(); break;
+            case Key.F9 when SpatialTest && _manualCheckpoint != null: RestorePresentation(_manualCheckpoint); break;
             case Key.Escape:
                 int close = menu >= 0 ? menu : _openOrder.Count > 0 ? _openOrder[^1] : -1;
                 if (close < 0) return; // Root quit belongs to Main.
@@ -546,6 +569,9 @@ public partial class ExpeditionView : Control
         // Keep keyboard input available. Never use Unfocusable: native menus must retain input.
         window.Unfocusable = false;
         window.Size = new Vector2I(Math.Min(Overview ? 1160 : 1000, usable.Size.X-16), Math.Min(Overview ? 880 : _docked ? 320 : 430, usable.Size.Y-32));
+        if (_spatialStageSize is { } fixedSize)
+            window.Size = new Vector2I(Math.Max(window.Size.X, fixedSize.X + (Overview ? 46 : 26)),
+                Math.Max(window.Size.Y, fixedSize.Y + S(150)));
         window.Position = Overview || !_docked
             ? usable.Position + (usable.Size-window.Size)/2
             : new Vector2I(usable.Position.X+(usable.Size.X-window.Size.X)/2, usable.End.Y-window.Size.Y-6);
@@ -582,7 +608,7 @@ public partial class ExpeditionView : Control
                 bool tight = regularSpace < required;
                 _overviewCaption.Visible = !tight;
                 _rootFooter.Visible = !tight;
-                Stage.CustomMinimumSize = new Vector2(0, tight ? 100 : 180);
+                if (_spatialStageSize == null) Stage.CustomMinimumSize = new Vector2(0, tight ? 100 : 180);
             }
             int budget = bounds.Size.X - 64;
             int statusWidth = Math.Max(300, (int)(budget * 380f/1366));

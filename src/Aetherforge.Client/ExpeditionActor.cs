@@ -1,4 +1,5 @@
 using Godot;
+using Aetherforge.Domain;
 using System;
 using System.Collections.Generic;
 
@@ -9,11 +10,13 @@ public partial class ExpeditionActor : Node3D
     public string Kind { get; private set; } = "guard";
     public string CurrentPose { get; private set; } = "idle";
     public float Height { get; private set; } = 2.1f;
-    public Vector3 AimPoint => GlobalPosition + Vector3.Up * Height * .64f;
-    public Vector3 Muzzle => _weapon != null ? _weapon.GlobalPosition + new Vector3(_enemy ? -.55f : .7f, 0, 0)
+    public Vector3 AimPoint => _rig?.Aim.GlobalPosition ?? (GlobalPosition + Vector3.Up * Height * .64f);
+    internal Vector3 HeadPoint => _rig?.Head.GlobalPosition ?? (GlobalPosition + Vector3.Up * Height);
+    public Vector3 Muzzle => _rig?.Muzzle.GlobalPosition ?? (_weapon != null ? _weapon.GlobalPosition + GlobalBasis * new Vector3(_enemy ? -.55f : .7f, 0, 0)
         : Kind == "watcher" ? _head.GlobalPosition + Vector3.Left * .16f
-        : Kind == "drone" ? _torso.GlobalPosition + new Vector3(-.12f, -.44f, -.06f) : AimPoint;
+        : Kind == "drone" ? _torso.GlobalPosition + new Vector3(-.12f, -.44f, -.06f) : AimPoint);
 
+    private TrialAllyVisual? _rig;
     private ExpeditionGeometry _g = null!;
     private Node3D _visual = null!, _torso = null!, _head = null!, _weapon = null!, _leftArm = null!, _rightArm = null!, _leftForearm = null!, _rightForearm = null!;
     private readonly List<Node3D> _hips = new();
@@ -25,14 +28,26 @@ public partial class ExpeditionActor : Node3D
     private readonly List<MeshInstance3D> _meshes = new();
     private readonly Dictionary<Node3D, Transform3D> _rest = new();
     private bool _enemy, _flashing;
+    /// <summary>Spatial enemies flash through ExpeditionImpactFeel instead of the shared hit material.</summary>
+    internal bool ExternalFlash { get; set; }
+    /// <summary>Spatial enemies leave through ExpeditionImpactFeel (thrown, toppled or dissolved), not this fall.</summary>
+    internal bool ExternalDeath { get; set; }
     private double _attackAt = -100, _hurtAt = -100, _healAt = -100, _shieldAt = -100, _deathAt = -1;
     private int _seed;
+    private string _hurtClip = "hurt";
     private float _attackReach;
 
-    internal void Build(ExpeditionGeometry geometry, string kind, int seed)
+    internal void Build(ExpeditionGeometry geometry, string kind, int seed, bool spatial = false)
     {
         _g = geometry; Kind = kind; _seed = seed;
         _enemy = kind != "guard" && kind != "gunner" && kind != "healer";
+        if (spatial && !_enemy)
+        {
+            _rig = new TrialAllyVisual(this, seed);
+            _rig.Reset(this, Vector3.Zero, 0);
+            Height = _rig.Head.Position.Y;
+            return;
+        }
         _visual = Pivot(this, "Visual", Vector3.Zero);
         // Enemy models use the same local forward (+X), then face the expedition.
         if (_enemy) _visual.Rotation = new Vector3(0, Mathf.Pi, 0);
@@ -430,6 +445,19 @@ public partial class ExpeditionActor : Node3D
         }
     }
 
+    /// <summary>Spatial impact on this actor: hurt or kill plus a reaction clip
+    /// proportional to the blow (heavy windup, strong hit, light hit).</summary>
+    internal void OnSpatialImpact(ExpeditionSpatialEvent impact)
+    {
+        OnEvent(impact.IsLethal ? "kill" : "hurt", impact.AtUs / 1e6);
+        _hurtClip = impact.Action?.Profile switch
+        {
+            ExpeditionActionProfile.ForemanHeavy => "hurt_heavy",
+            ExpeditionActionProfile.Foreman or ExpeditionActionProfile.Sentry => "hurt_head",
+            _ => "hurt"
+        };
+    }
+
     public void AimAttack(Vector3 target)
     {
         _attackReach = Mathf.Clamp(Mathf.Abs(target.X - GlobalPosition.X) - .85f, 0, 4.2f);
@@ -437,10 +465,33 @@ public partial class ExpeditionActor : Node3D
 
     public void ResetPose()
     {
-        _attackAt = _hurtAt = _healAt = _shieldAt = -100; _deathAt = -1;
+        _attackAt = _hurtAt = _healAt = _shieldAt = -100; _deathAt = -1; _hurtClip = "hurt";
         foreach (var mesh in _meshes) mesh.MaterialOverlay = null;
         _flashing = false; Visible = true;
     }
+
+    internal void PoseSpatial(ExpeditionSpatialActor actor, Vector3 at, long visualUs,
+        bool alive, long shieldAt, bool snap)
+    {
+        float heading = actor.Heading * Mathf.Pi / 180000;
+        if (_rig != null)
+        {
+            float yaw = -heading - Mathf.Pi / 2;
+            if (snap) _rig.Reset(this, at, yaw);
+            _rig.PresentSpatial(this, at, yaw, visualUs, actor, alive, shieldAt, _hurtAt, _deathAt, _hurtClip, snap);
+            CurrentPose = _rig.Pose.Clip;
+            return;
+        }
+        Position = at;
+        Rotation = new Vector3(0, -heading - Mathf.Pi, 0);
+        if (actor.Action is { } action && !actor.ActionCancelled)
+            _attackAt = action.StartedAtUs / 1e6;
+        else _attackAt = -100;
+        Pose(visualUs / 1e6, 0, actor.Moving, alive, false, snap && _deathAt < 0);
+    }
+
+    internal (Aabb Bounds, Transform3D Transform)? SpatialFraming => _rig == null
+        ? null : (_rig.FramingBounds, _rig.Root.GlobalTransform);
 
     /// <summary>Absolute sampled poses: neither wall time nor delta advances an animation.</summary>
     public void Pose(double elapsed, double distance, bool marching, bool alive, bool shielded, bool settled = false)
@@ -521,12 +572,12 @@ public partial class ExpeditionActor : Node3D
         _visual.Position += new Vector3((_enemy ? 1 : -1) * hurt * .12f, 0, 0);
         _torso.Rotation += new Vector3(0, 0, (_enemy ? -1 : 1) * hurt * .10f);
         bool flash = !settled && elapsed >= _hurtAt && elapsed - _hurtAt < .075 && alive;
-        if (flash != _flashing)
+        if (!ExternalFlash && flash != _flashing)
         {
             foreach (var mesh in _meshes) mesh.MaterialOverlay = flash ? _g.Material("hit") : null;
             _flashing = flash;
         }
-        if (!alive)
+        if (!alive && !ExternalDeath)
         {
             // The simulation stops Elapsed in terminal phases. Show the settled corpse there
             // rather than introducing an independent clock that would also break pause.

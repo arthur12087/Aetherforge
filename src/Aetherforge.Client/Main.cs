@@ -66,9 +66,22 @@ public partial class Main : Node
             if (_options.TryGetValue("time-scale", out var scale) && double.TryParse(scale, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out var speed))
                 Engine.TimeScale = Math.Clamp(speed, .1, 16);
             _expedition = new ExpeditionView { Overview = _options.ContainsKey("overview") || DisplayServer.GetName() == "headless" };
+            bool spatial = _options.ContainsKey("spatial-expedition");
+            if (spatial)
+            {
+                var dimensions = Option("spatial-stage", "").Split('x', 2);
+                Vector2I? stage = dimensions.Length == 2 && int.TryParse(dimensions[0], out int width) &&
+                    int.TryParse(dimensions[1], out int height) && width is >= 480 and <= 1600 && height is >= 100 and <= 450
+                    ? new Vector2I(width, height) : null;
+                // "--spatial-level=N" starts the party at level N (1-20); "--spatial-prepared" is level 20.
+                int level = _options.TryGetValue("spatial-level", out var raw) && int.TryParse(raw, out int parsed)
+                    ? Math.Clamp(parsed, 1, 20) : _options.ContainsKey("spatial-prepared") ? 20 : 1;
+                _expedition.ConfigureSpatialTest(level, stage);
+                _expedition.SpatialManualClock = _options.ContainsKey("spatial-presentation-check") || _options.ContainsKey("spatial-audio-check");
+            }
             AddChild(_expedition);
             _expedition.DetailedHud = _options.ContainsKey("hud-details");
-            if (_options.ContainsKey("ui-check") || _options.ContainsKey("progression-check") || _options.ContainsKey("equipment-check"))
+            if (_options.ContainsKey("ui-check") || _options.ContainsKey("progression-check") || _options.ContainsKey("equipment-check") || _options.ContainsKey("number-layout-check"))
             {
                 if (_options.TryGetValue("qa-size", out var qaSize))
                 {
@@ -97,7 +110,32 @@ public partial class Main : Node
                 var componentCheck = new UiV15Check { EvidencePath = Option("ui-evidence", ""), CaptureDirectory = Option("ui-captures", "") };
                 componentCheck.Bind(_expedition); AddChild(componentCheck);
             }
-            var audio = new ExpeditionAudio(); audio.Bind(_expedition.Simulation); AddChild(audio);
+            if (!spatial)
+            {
+                var audio = new ExpeditionAudio(); audio.Bind(_expedition.Simulation); AddChild(audio);
+            }
+            if (spatial && _options.ContainsKey("spatial-presentation-check"))
+            {
+                var check = new ExpeditionSpatialPresentationCheck();
+                check.Bind(_expedition, Option("ui-captures", "user://spatial-evidence"), Option("spatial-fixture", "") == "only");
+                AddChild(check);
+            }
+            if (spatial && _options.ContainsKey("spatial-audio-check"))
+            {
+                var check = new ExpeditionAudioCheck();
+                check.Bind(_expedition, Option("ui-captures", "user://audio-evidence"));
+                AddChild(check);
+            }
+            if (_options.ContainsKey("presentation-check"))
+            {
+                var check = new ExpeditionPresentationCheck { EvidencePath = Option("ui-evidence", ""), CaptureDirectory = Option("ui-captures", ""), Fast = _options.ContainsKey("presentation-fast") };
+                check.Bind(_expedition); AddChild(check);
+            }
+            if (_options.ContainsKey("number-layout-check"))
+            {
+                var check = new ExpeditionNumberLayoutCheck { EvidencePath = Option("ui-evidence", ""), CaptureDirectory = Option("ui-captures", "") };
+                check.Bind(_expedition); AddChild(check);
+            }
             if (_options.ContainsKey("layout-check") || _options.ContainsKey("expedition-smoke")) VerifyExpedition(_expedition);
             if (_options.ContainsKey("interaction-check"))
             {
